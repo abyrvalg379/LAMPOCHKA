@@ -10,7 +10,10 @@ import re
 import shutil
 import sys
 import zipfile
-
+import tempfile
+import uuid
+import time
+from functools import lru_cache
 import bpy
 from mathutils import Vector, Matrix
 from bpy.props import (
@@ -58,47 +61,95 @@ _last_active_light = None
 _settings_were_open = False
 
 
+_light_stamp = None
+_light_names = ()
+_light_positions = {}
+_scene_key = None
+_next_verify = 0.0
+
+
+def _scene_stamp(scene):
+    return (scene.as_pointer(), len(bpy.data.lights), len(bpy.data.collections))
+
+
 @persistent
-def sync_handler(scene):
-    """Auto-sync selected light from viewport."""
-    global _last_active_light, _settings_were_open
+def _reset_light_cache(*args):
+    global _light_stamp, _scene_key
+    _light_stamp = _scene_key = None
+
+
+def _needs_sync(scene, depsgraph, active):
+    if (_light_stamp != _scene_stamp(scene)
+            or len(scene.lm_settings.lights_slots) != len(_light_names)):
+        return True
+    if active and active.type == 'LIGHT' and active.name not in _light_positions:
+        return True
+    if depsgraph is not None:
+        if depsgraph.id_type_updated('COLLECTION'):
+            return True
+        for change in depsgraph.updates:
+            obj = change.id
+            if isinstance(obj, bpy.types.Object):
+                if (obj.type == 'LIGHT') != (obj.name in _light_positions):
+                    return True
+            elif isinstance(obj, bpy.types.Scene) and change.is_updated_geometry:
+                return True
+    return False
+
+
+@persistent
+def sync_handler(scene, depsgraph=None):
+    """Use a name-only mirror between structural changes, never retain RNA objects."""
+    global _light_stamp, _light_names, _light_positions, _last_active_light
     try:
         context = bpy.context
-        if not hasattr(context, 'scene') or context.scene is None:
+        scene = getattr(context, "scene", None)
+        if scene is None or not hasattr(scene, "lm_settings"):
             return
-        settings = context.scene.lm_settings
+        settings = scene.lm_settings
         active = context.active_object
-
-        if active and active.type == 'LIGHT':
-            lights = [o for o in context.scene.objects if o.type == 'LIGHT']
-            if active in lights:
-                idx = lights.index(active)
-                if settings.selected_index != idx:
-                    # Check if settings were open BEFORE changing index
-                    settings_open = bool(settings.settings_light)
-                    _settings_were_open = settings_open
-
+        if not _needs_sync(scene, depsgraph, active):
+            if active and active.type == 'LIGHT':
+                idx = _light_positions.get(active.name)
+                if idx is not None and settings.selected_index != idx:
                     settings.selected_index = idx
-
-                    # Transfer settings state to new light
-                    if _settings_were_open:
+                    if settings.settings_light:
                         settings.settings_light = active.name
-                    else:
-                        settings.settings_light = ""
-
                 _last_active_light = active.name
-        # keep the fixed-height light list in sync with the scene
-        if hasattr(settings, "lights_slots"):
-            _sync_light_slots(settings, get_scene_lights(context))
-        # keep library folders filled (addon enabled mid-session, scene
-        # switch inside one file) — no-op while every folder is alive
-        _resolve_scene_folders()
-    except Exception:
-        pass
+            return
+        lights = get_scene_lights(context)
+        if (len(settings.lights_slots) != len(lights) or settings.solo_pending):
+            if not any(ob.get("lm_solo_active") for ob in lights):
+                _restore_solo(lights)
+                if settings.solo_pending:
+                    settings.solo_pending = False
+        _sync_light_slots(settings, lights)
+        _light_names = tuple(ob.name for ob in lights)
+        _light_positions = {name: i for i, name in enumerate(_light_names)}
+        _light_stamp = _scene_stamp(scene)
+        if active and active.type == 'LIGHT' and active.name in _light_positions:
+            idx = _light_positions[active.name]
+            if settings.selected_index != idx:
+                settings.selected_index = idx
+                if settings.settings_light:
+                    settings.settings_light = active.name
+            _last_active_light = active.name
+    except (AttributeError, RuntimeError, ReferenceError):
+        _light_stamp = None
 
 
 def _batch_lights(context):
     """Objects currently in the batch group (marked with lm_batch)."""
+    if _light_stamp is not None and _light_stamp == _scene_stamp(context.scene):
+        objects = context.view_layer.objects
+        batch = []
+        for name in _light_names:
+            ob = objects.get(name)
+            if ob is None:
+                ob = context.scene.objects.get(name)
+            if ob and ob.type == 'LIGHT' and ob.get("lm_batch"):
+                batch.append(ob)
+        return batch
     return [ob for ob in get_scene_lights(context) if ob.get("lm_batch")]
 
 
@@ -126,9 +177,10 @@ def _sync_light_slots(settings, lights):
     if [s.name for s in slots] == names:
         return False
     slots.clear()
-    for name in names:
+    for ob in lights:
         slot = slots.add()
-        slot.name = name
+        slot.name = ob.name
+        slot.runtime_id = str(getattr(ob, "session_uid", ""))
     return True
 
 
@@ -139,7 +191,7 @@ def _sync_light_slots(settings, lights):
 class LM_LightSlot(PropertyGroup):
     """Mirror entry of one scene light for the template_list; the built-in
     .name holds the light object name."""
-
+    runtime_id: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
 class LM_FavoriteSlot(PropertyGroup):
     """Favorite preset entry; the built-in .name holds the key
@@ -147,6 +199,8 @@ class LM_FavoriteSlot(PropertyGroup):
 
 
 class LM_SceneSettings(PropertyGroup):
+    solo_pending: BoolProperty(default=False, options={'HIDDEN'})
+    manual_order: BoolProperty(default=False, options={'HIDDEN'})
     selected_index: IntProperty(name="Selected Index", default=-1)
     lights_open: BoolProperty(
         name="Lights",
@@ -192,57 +246,20 @@ HDRI_PREVIEW_LIMIT = 30 * 1024 * 1024  # skip previews for huge files
 
 
 def hdri_enum_items(self, context):
-    """Dynamic enum items (with thumbnails) for HDRI files in the folder.
-    Scanned recursively — library subfolders are part of the collection.
-    Files over HDRI_PREVIEW_LIMIT get a plain icon: generating previews
-    for multi-hundred-MB exr files freezes the UI."""
-    global _hdri_cache_folder
-    folder = self.hdri_folder
+    return _browser("hdri", self.hdri_folder)
 
-    if _hdri_cache_folder == folder and _hdri_enum_cache:
-        return _hdri_enum_cache
 
-    if _hdri_pcoll is not None and _hdri_cache_folder != folder:
-        _hdri_pcoll.clear()
+def _owned(nodes, role):
+    return next((n for n in nodes if n.get("lm_role") == role), None)
 
-    _hdri_enum_cache.clear()
-    _hdri_cache_folder = folder
 
-    if not folder or not os.path.isdir(folder) or _hdri_pcoll is None:
-        return _hdri_enum_cache
-
-    files = []
-    for root, dirs, names in os.walk(folder):
-        dirs.sort()
-        for filename in sorted(names):
-            if filename.lower().endswith(HDRI_EXTENSIONS):
-                files.append(os.path.join(root, filename))
-
-    for filepath in files:
-        rel = os.path.relpath(filepath, folder)
-        name = os.path.splitext(rel)[0]
-        try:
-            if os.path.getsize(filepath) <= HDRI_PREVIEW_LIMIT:
-                icon = _hdri_pcoll.load(filepath, filepath, 'IMAGE').icon_id
-            else:
-                icon = 0  # too big for a live preview
-            _hdri_enum_cache.append(
-                (filepath, name, filepath, icon, len(_hdri_enum_cache)))
-        except Exception:
-            continue
-
-    return _hdri_enum_cache
+def _mark(node, role):
+    node["lm_role"] = role
+    node.name = role
 
 
 def hdri_find_mapping_node(world):
-    nodes = world.node_tree.nodes
-    node = nodes.get('HDRI Mapping')
-    if node and node.type == 'MAPPING':
-        return node
-    for node in nodes:
-        if node.type == 'MAPPING':
-            return node
-    return None
+    return _owned(world.node_tree.nodes, "HDRI Mapping")
 
 
 def update_hdri_rotation(self, context):
@@ -260,10 +277,9 @@ def update_hdri_power(self, context):
     try:
         world = context.scene.world
         if world and world.use_nodes:
-            for node in world.node_tree.nodes:
-                if node.type == 'BACKGROUND':
-                    node.inputs['Strength'].default_value = self.power
-                    break
+            node = _owned(world.node_tree.nodes, "LM Background")
+            if node:
+                node.inputs['Strength'].default_value = self.power
     except Exception:
         pass
 
@@ -291,15 +307,19 @@ def _hdri_ensure_camera_mix(world, enabled, color):
         return
     nodes = world.node_tree.nodes
     links = world.node_tree.links
-    env = _find_node(nodes, 'TEX_ENVIRONMENT')
-    background = _find_node(nodes, 'BACKGROUND')
-    mix = nodes.get(LM_CAM_MIX)
+    env = _owned(nodes, "LM Environment")
+    background = _owned(nodes, "LM Background")
+    mix = _owned(nodes, LM_CAM_MIX)
 
     if not enabled:
-        if mix is not None and env is not None and background is not None:
-            links.new(env.outputs['Color'], background.inputs['Color'])
+        if mix is not None and background is not None:
+            original = mix.inputs['Color1']
+            target = background.inputs['Color']
+            if (original.is_linked and target.is_linked
+                    and target.links[0].from_node == mix):
+                links.new(original.links[0].from_socket, target)
         for marker in (LM_CAM_MIX, LM_CAM_PATH):
-            node = nodes.get(marker)
+            node = _owned(nodes, marker)
             if node is not None:
                 nodes.remove(node)
         return
@@ -311,62 +331,79 @@ def _hdri_ensure_camera_mix(world, enabled, color):
         if mix is not None:
             nodes.remove(mix)
         mix = nodes.new('ShaderNodeMixRGB')
-        mix.name = LM_CAM_MIX
+        _mark(mix, LM_CAM_MIX)
         mix.label = LM_CAM_MIX
         mix.blend_type = 'MIX'
         mix.location = (env.location.x + 200, env.location.y - 200)
         path = nodes.new('ShaderNodeLightPath')
-        path.name = LM_CAM_PATH
+        _mark(path, LM_CAM_PATH)
         path.label = LM_CAM_PATH
         path.location = (mix.location.x - 200, mix.location.y - 200)
-        links.new(env.outputs['Color'], mix.inputs['Color1'])
+        current = background.inputs['Color']
+        source = current.links[0].from_socket if current.is_linked else env.outputs['Color']
+        links.new(source, mix.inputs['Color1'])
         links.new(mix.outputs['Color'], background.inputs['Color'])
         links.new(path.outputs['Is Camera Ray'], mix.inputs['Fac'])
     mix.inputs['Color2'].default_value = (color[0], color[1], color[2], 1.0)
 
 
 def _hdri_apply_image(context, filepath):
-    """Build or update the world HDRI node chain with the given image."""
+    """Keep the original World surface connected to input 1 of a bypass."""
+    image = bpy.data.images.load(filepath, check_existing=True)
     world = context.scene.world
     if world is None:
         world = bpy.data.worlds.new("World")
         context.scene.world = world
+    elif world.users > 1 or world.library:
+        world = world.copy()
+        context.scene.world = world
+    was_nodes = world.use_nodes
     world.use_nodes = True
     nodes = world.node_tree.nodes
     links = world.node_tree.links
-
-    image = bpy.data.images.load(filepath, check_existing=True)
-
-    env = _find_node(nodes, 'TEX_ENVIRONMENT')
-    background = _find_node(nodes, 'BACKGROUND')
-
+    env = _owned(nodes, "LM Environment")
+    background = _owned(nodes, "LM Background")
     if env is not None and background is not None:
-        # World already has an environment setup — swap the image only
         env.image = image
     else:
-        # Plain world — build the HDRI node tree
-        nodes.clear()
         node_texcoord = nodes.new('ShaderNodeTexCoord')
         node_mapping = nodes.new('ShaderNodeMapping')
         env = nodes.new('ShaderNodeTexEnvironment')
         background = nodes.new('ShaderNodeBackground')
-        node_output = nodes.new('ShaderNodeOutputWorld')
+        _mark(env, "LM Environment")
+        _mark(background, "LM Background")
+        _mark(node_texcoord, "LM Coordinates")
+        background["lm_was_nodes"] = was_nodes
+        node_output = next((n for n in nodes if n.type == 'OUTPUT_WORLD'
+                            and n.is_active_output), None)
+        if node_output is None:
+            node_output = nodes.new('ShaderNodeOutputWorld')
+            background["lm_empty_world"] = True
 
-        node_mapping.name = 'HDRI Mapping'
+        _mark(node_mapping, 'HDRI Mapping')
         node_mapping.label = 'HDRI Mapping'
 
         node_texcoord.location = (-800, 0)
         node_mapping.location = (-600, 0)
         env.location = (-400, 0)
         background.location = (-200, 0)
-        node_output.location = (0, 0)
+
 
         env.image = image
 
         links.new(node_texcoord.outputs['Generated'], node_mapping.inputs['Vector'])
         links.new(node_mapping.outputs['Vector'], env.inputs['Vector'])
         links.new(env.outputs['Color'], background.inputs['Color'])
-        links.new(background.outputs['Background'], node_output.inputs['Surface'])
+        surface = node_output.inputs['Surface']
+        if surface.is_linked:
+            bypass = nodes.new("ShaderNodeMixShader")
+            _mark(bypass, "LM World Switch")
+            bypass.inputs[0].default_value = 1.0
+            links.new(surface.links[0].from_socket, bypass.inputs[1])
+            links.new(background.outputs['Background'], bypass.inputs[2])
+            links.new(bypass.outputs[0], surface)
+        else:
+            links.new(background.outputs['Background'], surface)
 
     hdri = context.scene.lm_hdri
     mapping = hdri_find_mapping_node(world)
@@ -487,26 +524,30 @@ def _config_folders():
 def _config_store_folder(key, folder):
     """Persist one last-used folder to the shared config (best effort)."""
     global _config_cache
-    folders = _config_folders()
-    if folders.get(key) == folder:
-        return
-    folders[key] = folder
+    path = _config_path()
+    directory = os.path.dirname(path)
     try:
-        path = _config_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        data = {}
+        os.makedirs(directory, exist_ok=True)
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
-            if not isinstance(data, dict):
-                data = {}
-        except Exception:
-            pass
+        except (FileNotFoundError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        folders = data.get("last_folders")
+        if not isinstance(folders, dict):
+            folders = {}
+        folders[key] = folder
         data["last_folders"] = folders
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-    except Exception:
-        pass
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            staged = os.path.join(tmp, "config.json")
+            with open(staged, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+            os.replace(staged, path)
+        _config_cache = None
+    except OSError as exc:
+        print("[LAMPOCHKA] Cannot remember library folder:", exc)
 
 
 _folder_sync_lock = False   # suppresses echo: seeding a scene must not
@@ -530,9 +571,9 @@ def _remember_folder(key, folder):
     global _folder_sync_lock
     if _folder_sync_lock or not folder:
         return
-    _config_store_folder(key, folder)
     if not os.path.isdir(folder):
         return
+    _config_store_folder(key, folder)
     prefs = get_lm_prefs(bpy.context)
     if prefs is None:
         return
@@ -721,7 +762,7 @@ class LM_AddonPreferences(AddonPreferences):
         name="Check for updates daily", default=True,
         description="Silently compare the installed version with the latest "
                     "GitHub release once a day (one anonymous request)")
-    update_checking: BoolProperty(name="Checking", default=False)
+    update_checking: BoolProperty(name="Checking", default=False, options={'SKIP_SAVE'})
     update_result: StringProperty(name="Update Check Result", default="")
     update_url: StringProperty(name="Latest Release URL", default="")
 
@@ -763,14 +804,15 @@ class LM_AddonPreferences(AddonPreferences):
         box = layout.box()
         box.label(text="Installed Preset Packages")
         base = _live_preset_base(context)
-        packages = _installed_packages(base) if base else []
+        packages = _package_rows(base) if base else []
         if not base:
             box.label(text="No presets folder", icon='INFO')
             return
         if not packages:
             box.label(text="No packages installed", icon='INFO')
             return
-        box.label(text="Folder: " + _folder_label(base), icon='FILE_FOLDER')
+        box.label(text="Folder: " + base, icon='FILE_FOLDER')
+        box.label(text="Removed packages stay in .lm-recovery-*")
         for name, count in packages:
             row = box.row(align=True)
             row.label(text="%s (%d)" % (name, count))
@@ -784,6 +826,8 @@ class LM_AddonPreferences(AddonPreferences):
 def load_post_handler(dummy):
     """Seed empty scene library folders from preferences / the shared
     config and repair saved folders that no longer exist on disk."""
+    _reset_light_cache()
+    _reset_browsers()
     try:
         context = bpy.context
         scene = getattr(context, "scene", None)
@@ -793,8 +837,7 @@ def load_post_handler(dummy):
         # keep the fixed-height light list in sync with the loaded file
         if hasattr(scene, "lm_settings") and hasattr(scene.lm_settings,
                                                     "lights_slots"):
-            _sync_light_slots(scene.lm_settings,
-                              [o for o in scene.objects if o.type == 'LIGHT'])
+            _sync_light_slots(scene.lm_settings, get_scene_lights(context))
         # Rotate toggle is always off in a fresh session — otherwise users
         # forget Shift+RMB is hijacked and blame the default navigation
         if hasattr(scene, "lm_hdri"):
@@ -844,7 +887,14 @@ def get_obj_light(obj):
 
 LM_BB_NODE = 'LM Blackbody'
 
-
+def _private_light(obj):
+    """Do not edit other instances of a shared light shader."""
+    light = get_obj_light(obj)
+    if light is not None and (getattr(light, "users", 1) > 1
+                              or getattr(light, "library", None)):
+        obj.data = light.copy()
+        light = obj.data
+    return light
 def _kelvin_targets(light):
     """Emission nodes whose Color input Kelvin may drive (unlinked only)."""
     if not light.use_nodes or light.node_tree is None:
@@ -860,7 +910,7 @@ def _lm_apply_kelvin(self, kelvin):
         return
     if self.get("lm_kelvin_mode") == "nodes" and light.use_nodes and light.node_tree:
         for node in light.node_tree.nodes:
-            if node.type == 'BLACKBODY':
+            if node.get('lm_role') == LM_BB_NODE:
                 node.inputs[0].default_value = kelvin
     else:
         light.color = kelvin_to_rgb(kelvin)
@@ -876,7 +926,7 @@ def lm_temperature_set(self, value):
 
 
 def lm_use_temperature_update(self, context):
-    light = get_obj_light(self)
+    light = _private_light(self)
     if light is None:
         return
     if self.lm_use_temperature:
@@ -888,10 +938,10 @@ def lm_use_temperature_update(self, context):
                      for node in targets}
             self["lm_base_data"] = json.dumps({"emissions": saved})
             tree = light.node_tree
-            bb = tree.nodes.get(LM_BB_NODE)
+            bb = _owned(tree.nodes, LM_BB_NODE)
             if bb is None or bb.type != 'BLACKBODY':
                 bb = tree.nodes.new('ShaderNodeBlackbody')
-                bb.name = LM_BB_NODE
+                _mark(bb, LM_BB_NODE)
                 bb.label = LM_BB_NODE
                 first = targets[0]
                 bb.location = (first.location.x - 200, first.location.y)
@@ -919,11 +969,11 @@ def lm_use_temperature_update(self, context):
                     continue
                 inp = node.inputs['Color']
                 for link in list(inp.links):
-                    if link.from_node.type == 'BLACKBODY':
+                    if link.from_node.get('lm_role') == LM_BB_NODE:
                         light.node_tree.links.remove(link)
                 inp.default_value = (list(color) + [1.0, 1.0])[:4]
             for node in list(light.node_tree.nodes):
-                if node.type == 'BLACKBODY' and node.name == LM_BB_NODE:
+                if node.type == 'BLACKBODY' and node.get("lm_role") == LM_BB_NODE:
                     light.node_tree.nodes.remove(node)
         elif saved and "color" in saved:
             light.color = saved["color"]
@@ -943,49 +993,16 @@ _ies_cache_folder = None
 
 
 def ies_enum_items(self, context):
-    """Dynamic enum items for IES files; thumbnails from thumbnails/ if present."""
-    global _ies_cache_folder
-    folder = self.ies_folder
-
-    if _ies_cache_folder == folder and _ies_enum_cache:
-        return _ies_enum_cache
-
-    if _ies_pcoll is not None and _ies_cache_folder != folder:
-        _ies_pcoll.clear()
-
-    _ies_enum_cache.clear()
-    _ies_cache_folder = folder
-
-    if not folder or not os.path.isdir(folder) or _ies_pcoll is None:
-        return _ies_enum_cache
-
-    try:
-        files = sorted(f for f in os.listdir(folder)
-                       if f.lower().endswith(IES_EXTENSIONS))
-    except OSError:
-        return _ies_enum_cache
-
-    for filename in files:
-        filepath = os.path.join(folder, filename)
-        name = os.path.splitext(filename)[0]
-        icon = 'LIGHT'  # .ies are text files, thumbnails are optional
-        thumb = _ies_thumbnail(folder, name)
-        if thumb is not None:
-            try:
-                icon = _ies_pcoll.load(thumb, thumb, 'IMAGE').icon_id
-            except Exception:
-                icon = 'LIGHT'
-        _ies_enum_cache.append(
-            (filepath, name, filepath, icon, len(_ies_enum_cache)))
-
-    return _ies_enum_cache
+    return _browser("ies", self.ies_folder)
 
 
-def _ies_thumbnail(folder, basename):
+def _ies_thumbnail(folder, basename, paths=None):
     """Lumio-style optional thumbnail: <folder>/thumbnails/<name>.jpg|png."""
+    paths = {} if paths is None else paths
+    files = _thumbs(os.path.join(folder, "thumbnails"), paths)
     for ext in ('.jpg', '.jpeg', '.png'):
-        candidate = os.path.join(folder, "thumbnails", basename + ext)
-        if os.path.isfile(candidate):
+        candidate = files.get(os.path.normcase(basename + ext))
+        if candidate:
             return candidate
     return None
 
@@ -1099,7 +1116,7 @@ def lm_sun_update(self, context):
     self["sunset"] = set_ if set_ is not None else -1.0
 
     if self.use_sky_sync:
-        _sync_world_sky(az, el)
+        _sync_world_sky(az, el, self.id_data)
 
     obj = self.sun_object
     if obj is None or obj.type != 'LIGHT':
@@ -1117,6 +1134,8 @@ def lm_sun_update(self, context):
         obj.rotation_euler = rot
 
     if self.kelvin_from_elevation:
+        if getattr(self, "kelvin_target", None) != obj:
+            self.kelvin_target = obj
         _sun_kelvin_apply(obj, _sun_kelvin_for_elevation(el))
 
 
@@ -1135,7 +1154,7 @@ def _sun_kelvin_apply(obj, kelvin):
     prop together with the branch choice — the branch must stay fixed for
     the whole run: once the blackbody is linked, _kelvin_targets() goes
     empty and would otherwise flip the next update into the color branch."""
-    light = obj.data
+    light = _private_light(obj)
     if light is None:
         return
     raw = obj.get("lm_sun_base_data")
@@ -1157,10 +1176,10 @@ def _sun_kelvin_apply(obj, kelvin):
         obj["lm_sun_base_data"] = json.dumps(saved)
     if saved["mode"] == "nodes" and light.use_nodes and light.node_tree:
         tree = light.node_tree
-        bb = tree.nodes.get(LM_SUN_BB_NODE)
+        bb = _owned(tree.nodes, LM_SUN_BB_NODE)
         if bb is None or bb.type != 'BLACKBODY':
             bb = tree.nodes.new('ShaderNodeBlackbody')
-            bb.name = LM_SUN_BB_NODE
+            _mark(bb, LM_SUN_BB_NODE)
             bb.label = LM_SUN_BB_NODE
             emission = next((n for n in tree.nodes if n.type == 'EMISSION'), None)
             if emission is not None:
@@ -1191,11 +1210,11 @@ def _sun_kelvin_restore(obj):
                 continue
             inp = node.inputs['Color']
             for link in list(inp.links):
-                if link.from_node.type == 'BLACKBODY':
+                if link.from_node.get('lm_role') == LM_SUN_BB_NODE:
                     tree.links.remove(link)
             inp.default_value = (list(color) + [1.0, 1.0])[:4]
         for node in list(tree.nodes):
-            if node.type == 'BLACKBODY' and node.name == LM_SUN_BB_NODE:
+            if node.type == 'BLACKBODY' and node.get("lm_role") == LM_SUN_BB_NODE:
                 tree.nodes.remove(node)
     elif saved and "color" in saved:
         light.color = saved["color"]
@@ -1211,17 +1230,22 @@ def lm_kelvin_from_elevation_update(self, context):
         lm_sun_update(self, context)
     else:
         _sun_kelvin_restore(obj)
+        self.kelvin_target = None
 
 
 LM_SKY_NODE = 'LM Sky'
 
 
-def _sync_world_sky(az, el):
+def _sync_world_sky(az, el, scene=None):
     """Point the world's Sky Texture at the sun.  Uses the first TEX_SKY
     node in the world tree (our 'LM Sky' preferred); if none exists, creates
     a Nishita one and wires it into an unlinked Background."""
     try:
-        world = bpy.context.scene.world
+        scene = scene if scene is not None else bpy.context.scene
+        world = scene.world
+        if world and (getattr(world, "users", 1) > 1 or getattr(world, "library", None)):
+            scene.world = world.copy()
+            world = scene.world
         if world is None or not world.use_nodes or world.node_tree is None:
             return
         nt = world.node_tree
@@ -1252,7 +1276,7 @@ def _lm_sun_dir(props):
     az, el = sun_azimuth_elevation(
         props.year, props.month, props.day, props.time_hours,
         props.latitude, props.longitude, props.utc_offset)
-    az = (az + props.north_offset) % 360.0
+    az = (az + math.degrees(props.north_offset)) % 360.0
     return az, el, math.radians(az), math.radians(el)
 
 
@@ -1260,14 +1284,24 @@ def _sun_elev_get(self):
     return self.get("sun_elevation", 0.0)
 
 
+def _sun_target_changed(self, context):
+    previous = self.kelvin_target
+    if previous is not None and previous != self.sun_object:
+        _sun_kelvin_restore(previous)
+        self.kelvin_target = None
+    lm_sun_update(self, context)
+
+
 class LM_SunSettings(PropertyGroup):
+    kelvin_target: PointerProperty(type=bpy.types.Object, options={'HIDDEN'})
     sun_object: PointerProperty(
         name="Sun",
         type=bpy.types.Object,
         description="Sun light to aim",
+        update=_sun_target_changed,
     )
     time_hours: FloatProperty(
-        name="Time", min=0.0, max=24.0, default=12.0, subtype='TIME',
+        name="Time (hours)", min=0.0, max=24.0, default=12.0,
         update=lm_sun_update,
         description="Local time of day — keyframe it to animate the day")
     day: IntProperty(name="Day", min=1, max=31, default=21, update=lm_sun_update)
@@ -1284,7 +1318,7 @@ class LM_SunSettings(PropertyGroup):
                               update=lm_sun_update,
                               description="Time zone offset from UTC in hours")
     north_offset: FloatProperty(
-        name="North Offset", min=0.0, max=360.0, default=0.0, subtype='ANGLE',
+        name="North Offset", min=0.0, max=math.tau, default=0.0, subtype='ANGLE',
         update=lm_sun_update,
         description="Rotate the whole setup: where north is in the scene")
     sun_distance: FloatProperty(
@@ -1372,7 +1406,7 @@ class LM_PT_SunPanel(bpy.types.Panel):
         col.prop(sun, "sun_object")
 
         col = layout.column(align=True)
-        col.prop(sun, "time_hours", text="Time")
+        col.prop(sun, "time_hours", text="Time (hours)")
         row = col.row(align=True)
         row.prop(sun, "day")
         row.prop(sun, "month")
@@ -1423,39 +1457,7 @@ LM_GOBO_MIX = 'LM Gobo Mix'
 
 
 def gobo_enum_items(self, context):
-    """Dynamic enum items (with thumbnails) for gobo images in the folder."""
-    global _gobo_cache_folder
-    folder = self.gobo_folder
-
-    if _gobo_cache_folder == folder and _gobo_enum_cache:
-        return _gobo_enum_cache
-
-    if _gobo_pcoll is not None and _gobo_cache_folder != folder:
-        _gobo_pcoll.clear()
-
-    _gobo_enum_cache.clear()
-    _gobo_cache_folder = folder
-
-    if not folder or not os.path.isdir(folder) or _gobo_pcoll is None:
-        return _gobo_enum_cache
-
-    try:
-        files = sorted(f for f in os.listdir(folder)
-                       if f.lower().endswith(GOBO_EXTENSIONS))
-    except OSError:
-        return _gobo_enum_cache
-
-    for filename in files:
-        filepath = os.path.join(folder, filename)
-        name = os.path.splitext(filename)[0]
-        try:
-            thumb = _gobo_pcoll.load(filepath, filepath, 'IMAGE').icon_id
-        except Exception:
-            thumb = 'TEXTURE'
-        _gobo_enum_cache.append(
-            (filepath, name, filepath, thumb, len(_gobo_enum_cache)))
-
-    return _gobo_enum_cache
+    return _browser("gobo", self.gobo_folder)
 
 
 GOBO_PROP_DEFAULTS = {
@@ -1499,21 +1501,21 @@ def _gobo_sync(light):
         return
     nodes = light.node_tree.nodes
     links = light.node_tree.links
-    image = nodes.get(LM_GOBO_IMAGE)
-    mix = nodes.get(LM_GOBO_MIX)
+    image = _owned(nodes, LM_GOBO_IMAGE)
+    mix = _owned(nodes, LM_GOBO_MIX)
     if image is None or mix is None or image.type != 'TEX_IMAGE':
         return
-    invert = nodes.get(LM_GOBO_INVERT)
+    invert = _owned(nodes, LM_GOBO_INVERT)
     if invert is None or invert.type != 'INVERT':
         invert = nodes.new('ShaderNodeInvert')
-        invert.name = LM_GOBO_INVERT
+        _mark(invert, LM_GOBO_INVERT)
         invert.label = LM_GOBO_INVERT
         invert.location = (image.location.x + 100, image.location.y - 100)
         links.new(image.outputs['Color'], invert.inputs['Color'])
         links.new(invert.outputs['Color'], mix.inputs['Color2'])
     invert.inputs['Fac'].default_value = 1.0 if _gprop(light, "lm_gobo_invert") else 0.0
     mix.inputs['Fac'].default_value = float(_gprop(light, "lm_gobo_mix"))
-    mapping = nodes.get(LM_GOBO_MAPPING)
+    mapping = _owned(nodes, LM_GOBO_MAPPING)
     if mapping is not None and mapping.type == 'MAPPING':
         sx = float(_gprop(light, "lm_gobo_scale_x"))
         if _gprop(light, "lm_gobo_flipx"):
@@ -1557,17 +1559,19 @@ def _gobo_cleanup_orphans(nodes):
     for node in list(nodes):
         if (node.type == 'TEX_COORD'
                 and not any(out.links for out in node.outputs)
-                and node.name == LM_GOBO_TEXCOORD):
+                and node.get("lm_role") == LM_GOBO_TEXCOORD):
             nodes.remove(node)
 
 
 def _lm_apply_gobo(obj, filepath):
     """Build or update the gobo projection chain on this light object."""
-    light = get_obj_light(obj)
+    light = _private_light(obj)
     if light is None:
         return {'CANCELLED'}
 
     image = bpy.data.images.load(filepath, check_existing=True)
+    was_nodes = light.use_nodes
+    light.use_nodes = True
     nodes, links, emission, output = _gobo_light_nodes(light)
 
     if emission is None or output is None:
@@ -1575,15 +1579,17 @@ def _lm_apply_gobo(obj, filepath):
         light.use_nodes = True
         nodes = light.node_tree.nodes
         links = light.node_tree.links
-        nodes.clear()
+        if len(nodes):
+            light.use_nodes = was_nodes
+            return {'CANCELLED'}
         texcoord = nodes.new('ShaderNodeTexCoord')
-        texcoord.name = LM_GOBO_TEXCOORD
+        _mark(texcoord, LM_GOBO_TEXCOORD)
         texcoord.label = LM_GOBO_TEXCOORD
         mapping = nodes.new('ShaderNodeMapping')
-        mapping.name = LM_GOBO_MAPPING
+        _mark(mapping, LM_GOBO_MAPPING)
         mapping.label = LM_GOBO_MAPPING
         tex_image = nodes.new('ShaderNodeTexImage')
-        tex_image.name = LM_GOBO_IMAGE
+        _mark(tex_image, LM_GOBO_IMAGE)
         tex_image.label = LM_GOBO_IMAGE
         tex_image.image = image
         emission = nodes.new('ShaderNodeEmission')
@@ -1596,11 +1602,11 @@ def _lm_apply_gobo(obj, filepath):
         output.location = (200, 0)
 
         invert = nodes.new('ShaderNodeInvert')
-        invert.name = LM_GOBO_INVERT
+        _mark(invert, LM_GOBO_INVERT)
         invert.label = LM_GOBO_INVERT
         invert.location = (-100, 0)
         mix = nodes.new('ShaderNodeMixRGB')
-        mix.name = LM_GOBO_MIX
+        _mark(mix, LM_GOBO_MIX)
         mix.label = LM_GOBO_MIX
         mix.blend_type = 'MULTIPLY'
         mix.location = (100, 0)
@@ -1613,16 +1619,16 @@ def _lm_apply_gobo(obj, filepath):
         links.new(emission.outputs['Emission'], output.inputs['Surface'])
     else:
         # Existing chain — insert (or update) the multiply mix before Emission Color
-        tex_image = nodes.get(LM_GOBO_IMAGE)
+        tex_image = _owned(nodes, LM_GOBO_IMAGE)
         if tex_image is None or tex_image.type != 'TEX_IMAGE':
             texcoord = nodes.new('ShaderNodeTexCoord')
-            texcoord.name = LM_GOBO_TEXCOORD
+            _mark(texcoord, LM_GOBO_TEXCOORD)
             texcoord.label = LM_GOBO_TEXCOORD
             mapping = nodes.new('ShaderNodeMapping')
-            mapping.name = LM_GOBO_MAPPING
+            _mark(mapping, LM_GOBO_MAPPING)
             mapping.label = LM_GOBO_MAPPING
             tex_image = nodes.new('ShaderNodeTexImage')
-            tex_image.name = LM_GOBO_IMAGE
+            _mark(tex_image, LM_GOBO_IMAGE)
             tex_image.label = LM_GOBO_IMAGE
             texcoord.location = (-600, emission.location.y)
             mapping.location = (-400, emission.location.y)
@@ -1631,13 +1637,13 @@ def _lm_apply_gobo(obj, filepath):
             links.new(mapping.outputs['Vector'], tex_image.inputs['Vector'])
         tex_image.image = image
 
-        mix = nodes.get(LM_GOBO_MIX)
+        mix = _owned(nodes, LM_GOBO_MIX)
         color_in = emission.inputs['Color']
         if mix is None or mix.type != 'MIX_RGB':
             if mix is not None:
                 nodes.remove(mix)
             mix = nodes.new('ShaderNodeMixRGB')
-            mix.name = LM_GOBO_MIX
+            _mark(mix, LM_GOBO_MIX)
             mix.label = LM_GOBO_MIX
             mix.blend_type = 'MULTIPLY'
             mix.location = (color_in.links[0].from_node.location.x + 100,
@@ -1655,10 +1661,10 @@ def _lm_apply_gobo(obj, filepath):
 
         # image -> invert -> mix: the invert lives in the chain so the
         # per-light toggle just flips its Fac
-        invert = nodes.get(LM_GOBO_INVERT)
+        invert = _owned(nodes, LM_GOBO_INVERT)
         if invert is None or invert.type != 'INVERT':
             invert = nodes.new('ShaderNodeInvert')
-            invert.name = LM_GOBO_INVERT
+            _mark(invert, LM_GOBO_INVERT)
             invert.label = LM_GOBO_INVERT
             invert.location = (tex_image.location.x + 100,
                                tex_image.location.y - 100)
@@ -1681,14 +1687,14 @@ def _gobo_apply_image(context, filepath):
 
 def _gobo_remove(context):
     obj = context.active_object
-    light = get_obj_light(obj)
+    light = _private_light(obj)
     if light is None or not light.use_nodes or light.node_tree is None:
         return {'FINISHED'}
     nodes = light.node_tree.nodes
     links = light.node_tree.links
 
     # Restore what fed the mix before removing it
-    mix = nodes.get(LM_GOBO_MIX)
+    mix = _owned(nodes, LM_GOBO_MIX)
     src = None
     mix_color = None
     if mix is not None and mix.type == 'MIX_RGB':
@@ -1697,16 +1703,16 @@ def _gobo_remove(context):
             src = color1.links[0].from_socket
         else:
             mix_color = tuple(color1.default_value[:3])
-        emission = next((n for n in nodes if n.type == 'EMISSION'), None)
+        targets = [link.to_socket for link in mix.outputs['Color'].links]
         nodes.remove(mix)
-        if emission is not None:
+        for target in targets:
             if src is not None:
-                links.new(src, emission.inputs['Color'])
-            else:
-                emission.inputs['Color'].default_value = tuple(mix_color) + (1.0,)
+                links.new(src, target)
+            elif mix_color is not None:
+                target.default_value = tuple(mix_color) + (1.0,)
 
     for node in list(nodes):
-        if node.name in (LM_GOBO_IMAGE, LM_GOBO_MAPPING, LM_GOBO_TEXCOORD,
+        if node.get("lm_role") in (LM_GOBO_IMAGE, LM_GOBO_MAPPING, LM_GOBO_TEXCOORD,
                          LM_GOBO_INVERT):
             nodes.remove(node)
     _gobo_cleanup_orphans(nodes)
@@ -1761,11 +1767,12 @@ class LM_OT_gobo_apply(bpy.types.Operator):
             self.report({'ERROR'},
                         "Gobo needs a cone — a Sun light has no position")
             return {'CANCELLED'}
-        if obj.data.type == 'POINT':
-            obj.data.type = 'SPOT'
-            self.report({'INFO'},
-                        f"{obj.name}: Point converted to Spot for the gobo")
         rv = _gobo_apply_image(context, filepath)
+        if rv == {'FINISHED'} and obj.data.type == 'POINT':
+            obj.data.type = 'SPOT'
+            self.report({'INFO'}, f"{obj.name}: Point converted to Spot for the gobo")
+        if rv == {'CANCELLED'}:
+            self.report({'WARNING'}, "Custom light shader kept. An Emission and Output are required")
         if rv == {'FINISHED'}:
             self.report({'INFO'},
                         "Gobo applied: " + os.path.basename(filepath))
@@ -1803,17 +1810,13 @@ class LM_PT_GoboPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.prop(gobo, "gobo_folder", text="")
         row.operator("light_manager.gobo_pick_folder", text="", icon='FILE_FOLDER')
+        row.operator("light_manager.refresh_library", text="", icon="FILE_REFRESH").kind = "gobo"
 
         if not gobo.gobo_folder:
             layout.label(text="Pick a folder with gobo textures", icon='INFO')
             return
-        if not os.path.isdir(gobo.gobo_folder):
-            layout.label(text="Folder not found: %s"
-                         % _folder_label(gobo.gobo_folder), icon='ERROR')
+        if not _library_ready(layout, "gobo", gobo.gobo_folder):
             return
-
-        # Trigger enum rebuild if needed, then check what we have
-        _ = gobo.selected_gobo
         if not _gobo_enum_cache:
             layout.label(text="No textures in folder", icon='INFO')
             return
@@ -1874,17 +1877,79 @@ PRESET_BLEND_EXT = '.blend'
 
 
 def _preset_collection(context):
-    """Get-or-create the dedicated collection that holds ALL preset objects.
-    Applying a preset wipes this collection first, so presets never mix
-    with each other or with the user's own lights."""
-    coll = bpy.data.collections.get(PRESET_COLLECTION_NAME)
+    """Only control the private rig of this scene, never infer ownership by name."""
+    scene = context.scene
+    coll = scene.lm_presets.rig
     if coll is None:
-        coll = bpy.data.collections.new(PRESET_COLLECTION_NAME)
-    try:
-        context.scene.collection.children.link(coll)
-    except RuntimeError:
-        pass  # already linked to this scene
+        return None
+    token = coll.get("lm_rig_id")
+    if (not token or coll.library or coll.users > 2 or len(coll.children)
+            or scene.collection.children.get(coll.name) != coll):
+        return None
+    seen = set()
+    for ob in coll.objects:
+        key = ob.get("lm_member_id")
+        if not key or key in seen:
+            return None
+        seen.add(key)
+        if (ob.get(LM_PRESET_PROP) != token or ob.library
+                or len(ob.users_collection) != 1
+                or (ob.type == 'LIGHT' and ob.data.users > 1)):
+            return None
     return coll
+
+
+_DEPENDENCIES = ("lights", "meshes", "curves", "materials", "node_groups",
+                 "textures", "images")
+
+
+def _dependency_snapshot():
+    """Short-lived identity sets used only around a synchronous append."""
+    return {key: set(getattr(bpy.data, key)) for key in _DEPENDENCIES}
+
+
+def _record_dependencies(coll, before):
+    records = []
+    for key in _DEPENDENCIES:
+        for block in getattr(bpy.data, key):
+            if block in before[key] or block.library or block.use_fake_user:
+                continue
+            block["lm_import_owner"] = coll["lm_rig_id"]
+            records.append((key, block.name))
+    coll["lm_imports"] = json.dumps(records)
+
+
+def _discard_rig(scene, coll):
+    """Remove only unreferenced data created by this import."""
+    token = coll.get("lm_rig_id")
+    try:
+        records = json.loads(coll.get("lm_imports", "[]"))
+    except (ValueError, TypeError):
+        records = []
+    objects = list(coll.objects)
+    if any(ob.get("lm_solo_active") for ob in objects):
+        _restore_solo([ob for ob in scene.objects if ob.type == 'LIGHT'])
+    if scene.collection.children.get(coll.name) == coll:
+        scene.collection.children.unlink(coll)
+    bpy.data.collections.remove(coll)
+    while objects:
+        unused = [ob for ob in objects if not ob.users]
+        if not unused:
+            break
+        for ob in unused:
+            objects.remove(ob)
+            bpy.data.objects.remove(ob, do_unlink=True)
+    for record in records if isinstance(records, list) else ():
+        if not isinstance(record, list) or len(record) != 2:
+            continue
+        key, name = record
+        if key not in _DEPENDENCIES or not isinstance(name, str):
+            continue
+        pool = getattr(bpy.data, key)
+        block = pool.get(name)
+        if (block is not None and not block.library and not block.users
+                and token and block.get("lm_import_owner") == token):
+            pool.remove(block, do_unlink=True)
 
 
 _presets_pcoll = None            # preview collection (module lifetime)
@@ -1909,29 +1974,54 @@ def _blend_collection_names(filepath):
         return []
 
 
-def _scan_presets_catalog(folder):
-    """Catalog every collection in every .blend under folder (recursive)."""
-    catalog = []
+@lru_cache(maxsize=1024)
+def _indexed_names(path, size, modified):
+    """Cache strings only. File metadata participates in the key."""
+    return tuple(_blend_collection_names(path))
+
+
+def _signature(path):
+    try:
+        stat = os.stat(path)
+        return stat.st_size, stat.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _catalog_steps(folder, catalog, watch):
     for root, dirs, files in os.walk(folder):
+        watch[root] = _signature(root)
         dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+        yield
         for fn in sorted(files):
             if not fn.lower().endswith(PRESET_BLEND_EXT):
                 continue
             path = os.path.join(root, fn)
-            for coll_name in _blend_collection_names(path):
-                catalog.append({"blend": path, "collection": coll_name})
+            stamp = _signature(path)
+            if stamp is not None:
+                watch[path] = stamp
+                for name in _indexed_names(path, *stamp):
+                    catalog.append({"blend": path, "collection": name})
+            yield
+
+
+def _scan_presets_catalog(folder):
+    """Blocking variant for package validation and background scripts."""
+    catalog = []
+    for _ in _catalog_steps(folder, catalog, {}):
+        pass
     return catalog
 
-
-def _preset_thumbnail(blend_folder, coll_name):
+def _preset_thumbnail(blend_folder, coll_name, paths=None):
     """Optional preview: <blend_folder>/thumbs|thumbnails/<name>.png|jpg.
     Names with spaces or underscores match either way (PLS uses spaces)."""
-    variants = {coll_name, coll_name.replace(" ", "_")}
+    paths = {} if paths is None else paths
     for sub in ("thumbs", "thumbnails"):
-        for variant in variants:
+        files = _thumbs(os.path.join(blend_folder, sub), paths)
+        for variant in (coll_name, coll_name.replace(" ", "_")):
             for ext in ('.png', '.jpg', '.jpeg'):
-                candidate = os.path.join(blend_folder, sub, variant + ext)
-                if os.path.isfile(candidate):
+                candidate = files.get(os.path.normcase(variant + ext))
+                if candidate:
                     return candidate
     return None
 
@@ -1947,8 +2037,7 @@ def _selected_setup(presets):
     if idx < 0 or idx >= len(_presets_catalog):
         return None
     entry = _presets_catalog[idx]
-    if not os.path.isfile(entry["blend"]):
-        return None
+
     return entry
 
 
@@ -1973,14 +2062,13 @@ def _load_collection_from_blend(filepath, coll_name):
 
 
 def _remove_collection_tree(coll):
-    """Remove a collection datablock and its sub-collections. Objects are
-    kept — unlink them or re-link elsewhere first."""
-    for child in list(coll.children):
+    """Release appended containers only when no other owner needs them."""
+    if coll.library or coll.users:
+        return
+    children = list(coll.children)
+    bpy.data.collections.remove(coll, do_unlink=True)
+    for child in children:
         _remove_collection_tree(child)
-    try:
-        bpy.data.collections.remove(coll)
-    except Exception:
-        pass
 
 
 def _descendants(ob):
@@ -2032,55 +2120,275 @@ def _extract_package(zip_path, dest):
         for entry in os.listdir(lib):
             src_entry = os.path.join(lib, entry)
             dst_entry = os.path.join(dest, entry)
-            if not os.path.exists(dst_entry):
-                shutil.move(src_entry, dst_entry)
-        shutil.rmtree(lib, ignore_errors=True)
+            if os.path.exists(dst_entry):
+                raise ValueError("Duplicate package entry: " + entry)
+            shutil.move(src_entry, dst_entry)
+        os.rmdir(lib)
 
 
 def preset_enum_items(self, context):
-    """Dynamic enum over the setup catalog; thumbnails from
-    thumbs|thumbnails beside each package .blend."""
-    global _presets_cache_folder, _presets_catalog
-    folder = self.preset_folder
+    return _browser("presets", self.preset_folder)
 
-    if _presets_cache_folder == folder and _presets_enum_cache:
-        return _presets_enum_cache
 
-    if _presets_pcoll is not None and _presets_cache_folder != folder:
-        _presets_pcoll.clear()
+# All Blender data access stays on the main thread. Only paths, file
+# signatures, enum strings and icon numbers survive a timer iteration.
+_BROWSERS = {
+    "hdri": ("lm_hdri", "hdri_folder"),
+    "ies": ("lm_ies", "ies_folder"),
+    "gobo": ("lm_gobo", "gobo_folder"),
+    "presets": ("lm_presets", "preset_folder"),
+}
+_jobs = {}
+_snapshots = {}
+_pending_watch = {}
+_package_listing = {}
+_next_watch = 0.0
 
-    _presets_enum_cache.clear()
-    _presets_cache_folder = folder
+
+def _interactive():
+    return not getattr(bpy.app, "background", True)
+
+
+def _reset_browsers():
+    global _presets_catalog
+    _jobs.clear()
+    _pending_watch.clear()
+    _snapshots.clear()
+    _package_listing.clear()
     _presets_catalog = []
+    for kind in _BROWSERS:
+        globals()["_" + kind + "_cache_folder"] = None
+        globals()["_" + kind + "_enum_cache"].clear()
 
-    if not folder or not os.path.isdir(folder) or _presets_pcoll is None:
-        return _presets_enum_cache
 
-    _presets_catalog = _scan_presets_catalog(folder)
+def _thumbs(directory, paths):
+    if directory not in paths:
+        try:
+            paths[directory] = {os.path.normcase(name): os.path.join(directory, name)
+                                for name in os.listdir(directory)}
+        except OSError:
+            paths[directory] = {}
+    return paths[directory]
 
-    name_counts = {}
-    for entry in _presets_catalog:
-        key = entry["collection"].lower()
-        name_counts[key] = name_counts.get(key, 0) + 1
 
-    for idx, entry in enumerate(_presets_catalog):
-        name = entry["collection"]
-        thumb = _preset_thumbnail(os.path.dirname(entry["blend"]), name)
-        icon = 'FILE'
-        if thumb is not None:
-            try:
-                icon = _presets_pcoll.load(thumb, thumb, 'IMAGE').icon_id
-            except Exception:
-                icon = 'FILE'
-        if name_counts[name.lower()] > 1:
-            label = "{0} [{1}]".format(
-                name, os.path.splitext(os.path.basename(entry["blend"]))[0])
+def _library_steps(kind, folder, pcoll, state):
+    global _presets_catalog
+    items, catalog, files = [], [], []
+    watch, thumbs, used = {}, {}, set()
+    stamp = _signature(folder) if folder else None
+    state["exists"] = bool(stamp and os.path.isdir(folder))
+    if folder:
+        watch[folder] = stamp
+    if state["exists"] and pcoll is not None:
+        if kind == "presets":
+            yield from _catalog_steps(folder, catalog, watch)
+        elif kind == "hdri":
+            for directory, dirs, names in os.walk(folder):
+                watch[directory] = _signature(directory)
+                dirs.sort()
+                files.extend(os.path.join(directory, n) for n in sorted(names)
+                             if n.lower().endswith(HDRI_EXTENSIONS))
+                yield
         else:
-            label = name
-        _presets_enum_cache.append(
-            (str(idx), label, entry["blend"], icon, idx))
+            extensions = IES_EXTENSIONS if kind == "ies" else GOBO_EXTENSIONS
+            try:
+                files = [os.path.join(folder, n) for n in sorted(os.listdir(folder))
+                         if n.lower().endswith(extensions)]
+            except OSError:
+                files = []
+            if kind == "ies":
+                directory = os.path.join(folder, "thumbnails")
+                watch[directory] = _signature(directory)
+            yield
 
-    return _presets_enum_cache
+    counts = {}
+    for entry in catalog:
+        key = entry["collection"].lower()
+        counts[key] = counts.get(key, 0) + 1
+
+    # RNA stores the integer, not the identifier. Keep the integer attached
+    # to the same asset when files are added ahead of it in sorted order.
+    previous = state.get("ids", {})
+    ids = {}
+    serial = state.get("serial", 0)
+    for idx, entry in enumerate(catalog if kind == "presets" else files):
+        if kind == "presets":
+            path, label = entry["blend"], entry["collection"]
+            identity = (path, label)
+            preview = _preset_thumbnail(os.path.dirname(path), label, thumbs)
+            identifier, icon = str(idx), 'FILE'
+            if counts[label.lower()] > 1:
+                label += " [" + os.path.splitext(os.path.basename(path))[0] + "]"
+        else:
+            identifier = identity = path = entry
+            label = os.path.splitext(os.path.relpath(path, folder))[0]
+            if kind == "ies":
+                preview, icon = _ies_thumbnail(folder, label, thumbs), 'LIGHT'
+            else:
+                preview, icon = path, (0 if kind == "hdri" else 'TEXTURE')
+        if preview:
+            sig = _signature(preview)
+            if sig and (kind != "hdri" or sig[0] <= HDRI_PREVIEW_LIMIT):
+                key = (preview, sig)
+                used.add(key)
+                icons = state["icons"]
+                if key not in icons:
+                    try:
+                        handle = repr(key)
+                        icons[key] = (handle, pcoll.load(handle, preview, 'IMAGE').icon_id)
+                    except (AttributeError, KeyError, OSError, RuntimeError, ValueError):
+                        pass
+                if key in icons:
+                    icon = icons[key][1]
+        number = previous.get(identity)
+        if number is None:
+            number = serial
+            serial += 1
+        ids[identity] = number
+        items.append((identifier, label, path, icon, number))
+        yield
+
+    for key in state["icons"].keys() - used:
+        handle, _ = state["icons"].pop(key)
+        if hasattr(pcoll, "__delitem__") and handle in pcoll:
+            del pcoll[handle]
+    if kind == "presets":
+        _presets_catalog = catalog
+    state.update(ids=ids, serial=serial, watch=watch, ready=True)
+    state["items"][:] = items
+
+
+def _browser(kind, folder):
+    prefix = "_" + kind
+    items = globals()[prefix + "_enum_cache"]
+    pcoll = globals()[prefix + "_pcoll"]
+    state = _snapshots.get(kind)
+    if not state or state["folder"] != folder or state["pcoll"] is not pcoll:
+        _jobs.pop(kind, None)
+        _pending_watch.pop(kind, None)
+        if pcoll is not None:
+            pcoll.clear()
+        items.clear()
+        state = _snapshots[kind] = dict(folder=folder, pcoll=pcoll, items=items,
+                                       icons={}, ready=False, watch={})
+    state["requested"] = time.monotonic()
+    if globals()[prefix + "_cache_folder"] != folder:
+        state["ready"] = False
+        globals()[prefix + "_cache_folder"] = folder
+    if not state["ready"] and kind not in _jobs:
+        steps = _library_steps(kind, folder, pcoll, state)
+        if _interactive():
+            _jobs[kind] = steps
+        else:
+            for _ in steps:
+                pass
+    return items
+
+
+def _refresh(kind):
+    _jobs.pop(kind, None)
+    _pending_watch.pop(kind, None)
+    globals()["_" + kind + "_cache_folder"] = None
+    if kind == "presets":
+        _package_listing.clear()
+
+
+def _redraw():
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def _step_jobs():
+    deadline = time.perf_counter() + 0.005
+    changed = False
+    while _jobs and time.perf_counter() < deadline:
+        for kind in list(_jobs):
+            try:
+                next(_jobs[kind])
+            except StopIteration:
+                _jobs.pop(kind, None)
+                changed = True
+            except Exception as exc:
+                print("[LAMPOCHKA] Library scan failed:", kind, exc)
+                _jobs.pop(kind, None)
+                _snapshots[kind]["ready"] = True
+                changed = True
+            if time.perf_counter() >= deadline:
+                break
+    if changed:
+        _redraw()
+
+
+def _watch(now):
+    global _next_watch
+    if now >= _next_watch:
+        _next_watch = now + 3.0
+        for kind, state in _snapshots.items():
+            if kind not in _jobs and now - state["requested"] <= 60:
+                _pending_watch.setdefault(kind, iter(state["watch"].items()))
+    deadline = time.perf_counter() + 0.002
+    for kind in list(_pending_watch):
+        for path, old in _pending_watch[kind]:
+            if _signature(path) != old:
+                folder = _snapshots[kind]["folder"]
+                _refresh(kind)
+                _browser(kind, folder)
+                break
+            if time.perf_counter() >= deadline:
+                return
+        else:
+            _pending_watch.pop(kind, None)
+
+
+def _maintain():
+    global _scene_key, _next_verify, _light_stamp
+    try:
+        scene = getattr(bpy.context, "scene", None)
+        if scene is None or not hasattr(scene, "lm_settings"):
+            return 0.5
+        now = time.monotonic()
+        if _scene_key != scene.as_pointer():
+            _scene_key = scene.as_pointer()
+            _resolve_scene_folders()
+            _next_verify = 0
+        if now >= _next_verify:
+            _next_verify = now + 3.0
+            _light_stamp = None
+            sync_handler(scene)
+        if not bpy.app.is_job_running("RENDER"):
+            _watch(now)
+            _step_jobs()
+    except Exception as exc:
+        print("[LAMPOCHKA] Library maintenance:", exc)
+    return 0.02 if _jobs or _pending_watch else 0.35
+
+
+class LM_OT_refresh_library(bpy.types.Operator):
+    """Refresh this library and keep the selected asset when possible"""
+    bl_idname = "light_manager.refresh_library"
+    bl_label = "Refresh Library"
+    kind: EnumProperty(items=[(key, key.upper(), "") for key in _BROWSERS])
+
+    def execute(self, context):
+        group, prop = _BROWSERS[self.kind]
+        if self.kind == "presets":
+            _indexed_names.cache_clear()
+        _refresh(self.kind)
+        _browser(self.kind, getattr(getattr(context.scene, group), prop))
+        return {'FINISHED'}
+
+
+def _library_ready(layout, kind, folder):
+    _browser(kind, folder)
+    if kind in _jobs:
+        layout.label(text="Scanning library…", icon='TIME')
+        return False
+    if not _snapshots[kind]["exists"]:
+        layout.label(text="Folder not found: " + _folder_label(folder), icon='ERROR')
+        return False
+    return True
 
 
 def _favorite_key(entry):
@@ -2157,13 +2465,12 @@ def _apply_setup_collection(context, report):
     if setup is None:
         report({'ERROR'}, "No valid setup selected")
         return False
+    previous = _preset_collection(context)
+    if presets.rig is not None and previous is None:
+        report({'ERROR'}, "Preset is shared or modified. Keep it and detach before replacing")
+        return False
 
-    # the Presets collection is wiped on every apply — one preset at
-    # a time, user's own lights are never touched
-    coll = _preset_collection(context)
-    for ob in list(coll.objects):
-        bpy.data.objects.remove(ob, do_unlink=True)
-
+    before = _dependency_snapshot()
     setup_coll = _load_collection_from_blend(
         setup["blend"], setup["collection"])
     if setup_coll is None:
@@ -2172,52 +2479,67 @@ def _apply_setup_collection(context, report):
                % (setup["collection"], os.path.basename(setup["blend"])))
         return False
 
-    applied = []
-    for ob in list(setup_coll.all_objects):
-        applied.append(ob)
-        try:
+    applied = list(setup_coll.all_objects)
+    if not applied or setup_coll.library or any(
+            ob.library or (ob.type == 'LIGHT' and ob.data.library) for ob in applied):
+        report({'ERROR'}, "Empty or linked setup. Previous lights kept")
+        return False
+    coll = bpy.data.collections.new(PRESET_COLLECTION_NAME)
+    token = uuid.uuid4().hex
+    coll["lm_rig_id"] = token
+    try:
+        for ob in applied:
             coll.objects.link(ob)
-        except RuntimeError:
-            pass    # already linked here
-        try:
-            ob[LM_PRESET_PROP] = 1
-        except Exception:
-            pass
-    _remove_collection_tree(setup_coll)
-    context.view_layer.update()
+            ob[LM_PRESET_PROP] = token
+            ob["lm_member_id"] = uuid.uuid4().hex
+            if ob.type == 'LIGHT' and ob.data.users > 1:
+                ob.data = ob.data.copy()
+        _record_dependencies(coll, before)
+        _remove_collection_tree(setup_coll)
+        context.scene.collection.children.link(coll)
+        presets.rig = coll
+        context.view_layer.update()
 
-    # Place the setup on the active object's pivot: shift every root of the
-    # appended hierarchy (the parent empty first) so the rig aims at what
-    # the user is lighting. No active object — keep authored coordinates.
-    active = getattr(context, "active_object", None)
-    if active is not None:
-        roots = [ob for ob in applied if ob.parent is None]
-        if roots:
-            delta = (active.matrix_world.translation
-                     - roots[0].matrix_world.translation)
-            for ob in roots:
-                ob.location = ob.location + delta
-            context.view_layer.update()
+        # Place the setup on the active object's pivot: shift every root of the
+        # appended hierarchy (the parent empty first) so the rig aims at what
+        # the user is lighting. No active object — keep authored coordinates.
+        active = getattr(context, "active_object", None)
+        if active is not None:
+            roots = [ob for ob in applied if ob.parent is None]
+            if roots:
+                delta = (active.matrix_world.translation
+                         - roots[0].matrix_world.translation)
+                for ob in roots:
+                    ob.location = ob.location + delta
+                context.view_layer.update()
 
-    # Authored orientation + the current rotation slider angle. Appended
-    # roots start clean, so the slider angle is the full rotation.
-    if presets.preset_rotation_z:
-        _apply_preset_rotation(context, presets.preset_rotation_z)
+        # Authored orientation + the current rotation slider angle. Appended
+        # roots start clean, so the slider angle is the full rotation.
+        if presets.preset_rotation_z:
+            _apply_preset_rotation(context, presets.preset_rotation_z)
 
-    # Master intensity: remember authored energies, apply the current
-    # factor. A base already stored on the data (from an earlier save or a
-    # LAMPOCHKA-authored package) wins — repeated applies never compound.
-    factor = presets.preset_intensity
-    for ob in applied:
-        if ob.type == 'LIGHT':
-            data = ob.data
-            base = data.get("lm_base_energy")
-            if base is None:
-                base = data.energy
-            data["lm_base_energy"] = base
-            data.energy = base * factor
+        # Master intensity: remember authored energies, apply the current
+        # factor. A base already stored on the data (from an earlier save or a
+        # LAMPOCHKA-authored package) wins — repeated applies never compound.
+        factor = presets.preset_intensity
+        for ob in applied:
+            if ob.type == 'LIGHT':
+                data = ob.data
+                base = data.get("lm_base_energy")
+                if base is None:
+                    base = data.energy
+                data["lm_base_energy"] = base
+                data.energy = base * factor
 
-    missing = _missing_preset_images(applied)
+        missing = _missing_preset_images(applied)
+    except Exception as exc:
+        presets.rig = previous
+        _discard_rig(context.scene, coll)
+        report({'ERROR'}, "Setup failed, previous lights kept: %s" % exc)
+        return False
+    if previous is not None:
+        _discard_rig(context.scene, previous)
+        coll.name = PRESET_COLLECTION_NAME
     if missing:
         report({'WARNING'},
                "Applied '%s' (%d objects); missing images: %s"
@@ -2228,22 +2550,39 @@ def _apply_setup_collection(context, report):
         report({'INFO'},
                "Applied '%s' (%d objects)"
                % (setup["collection"], len(applied)))
+    presets.last_setup = presets.selected_preset
+    presets.load_error = ""
     return True
 
 
 def update_preset_selected(self, context):
     """Enum update: switching presets applies them immediately — the
     carousel browses by lighting the scene, no separate Apply click."""
+    if getattr(self, "restoring", False):
+        return
+
+    def report(level, message):
+        _print_report(level, message)
+        if 'ERROR' in level:
+            self.load_error = message
+
     try:
-        _apply_setup_collection(context, _print_report)
-    except Exception:
-        pass
+        if _apply_setup_collection(context, report) or self is None:
+            return
+    except Exception as exc:
+        report({'ERROR'}, str(exc))
+    if self.last_setup and any(it[0] == self.last_setup for it in _presets_enum_cache):
+        self.restoring = True
+        try:
+            self.selected_preset = self.last_setup
+        finally:
+            self.restoring = False
 
 
 def update_preset_intensity(self, context):
     """Master intensity: scale every applied preset light relative to its
     stored base energy (no compounding on repeated updates)."""
-    coll = bpy.data.collections.get(PRESET_COLLECTION_NAME)
+    coll = _preset_collection(context)
     if coll is None:
         return
     factor = self.preset_intensity
@@ -2265,7 +2604,7 @@ def _apply_preset_rotation(context, angle):
     to the given Z angle. The angle already applied to the roots (stored
     on them as an ID prop) is subtracted, so repeated applies and slider
     moves never compound."""
-    coll = bpy.data.collections.get(PRESET_COLLECTION_NAME)
+    coll = _preset_collection(context)
     if coll is None:
         return
     roots = [ob for ob in coll.objects
@@ -2280,7 +2619,9 @@ def _apply_preset_rotation(context, angle):
     if abs(delta) < 1e-9:
         return
     context.view_layer.update()
-    rot = Matrix.Rotation(delta, 4, 'Z')
+    pivot = roots[0].matrix_world.translation.copy()
+    rot = (Matrix.Translation(pivot) @ Matrix.Rotation(delta, 4, 'Z')
+           @ Matrix.Translation(-pivot))
     for ob in roots:
         ob.matrix_world = rot @ ob.matrix_world
         ob["lm_rot_z"] = float(angle)
@@ -2297,6 +2638,10 @@ def update_preset_rotation(self, context):
 
 
 class LM_PresetSettings(PropertyGroup):
+    restoring: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    last_setup: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    load_error: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    rig: PointerProperty(type=bpy.types.Collection, options={'HIDDEN'})
     preset_folder: StringProperty(
         name="Presets Folder",
         subtype='DIR_PATH',
@@ -2364,9 +2709,18 @@ class LM_OT_preset_save(bpy.types.Operator):
     bl_label = "Save Setup"
     bl_options = {'REGISTER'}
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=420)
+
+    def draw(self, context):
+        props = context.scene.lm_presets
+        self.layout.label(text="Save all scene lights and their rig hierarchies")
+        self.layout.label(text="Children of parent empties may include geometry", icon='INFO')
+        self.layout.label(text=props.preset_folder)
+        self.layout.prop(props, "preset_name")
     @classmethod
     def poll(cls, context):
-        return any(ob.type == 'LIGHT' for ob in context.scene.objects)
+        return bool(context.scene.lm_settings.lights_slots)
 
     def execute(self, context):
         presets = context.scene.lm_presets
@@ -2398,7 +2752,11 @@ class LM_OT_preset_save(bpy.types.Operator):
 
         safe = _safe_filename(name)
         filepath = os.path.join(folder, safe + PRESET_BLEND_EXT)
-        overwritten = os.path.isfile(filepath)
+        if (os.path.lexists(filepath) or
+                (bpy.data.filepath and os.path.normcase(os.path.realpath(filepath)) ==
+                 os.path.normcase(os.path.realpath(bpy.data.filepath)))):
+            self.report({'ERROR'}, "File already exists. Choose a new setup name")
+            return {'CANCELLED'}
         save_coll = bpy.data.collections.new(safe)
         try:
             # every kept object goes into the collection: children of a
@@ -2406,7 +2764,14 @@ class LM_OT_preset_save(bpy.types.Operator):
             # collection membership guarantees they are written
             for ob in keep:
                 save_coll.objects.link(ob)
-            bpy.data.libraries.write(filepath, {save_coll}, compress=True)
+            with tempfile.TemporaryDirectory(dir=folder, prefix=".lm-save-") as tmp:
+                staged = os.path.join(tmp, "setup.blend")
+                bpy.data.libraries.write(staged, {save_coll}, compress=True)
+                # Atomic, no replacement even if another process won the race.
+                if os.name == 'nt':
+                    os.rename(staged, filepath)
+                else:
+                    os.link(staged, filepath)
         except Exception as ex:
             self.report({'ERROR'}, "Save failed: %s" % ex)
             return {'CANCELLED'}
@@ -2416,13 +2781,22 @@ class LM_OT_preset_save(bpy.types.Operator):
             except Exception:
                 pass
         presets.preset_name = ""
-        global _presets_cache_folder
-        _presets_cache_folder = None    # force the enum rescan
-        self.report({'INFO'}, "Saved: " + os.path.basename(filepath)
-                    + (" (overwritten)" if overwritten else ""))
+        _refresh("presets")
+        self.report({'INFO'}, "Saved: " + os.path.basename(filepath))
         return {'FINISHED'}
 
+class LM_OT_detach_preset(bpy.types.Operator):
+    """Keep the current objects and release them from preset management"""
+    bl_idname = "light_manager.detach_preset"
+    bl_label = "Keep Lights and Detach"
+    bl_options = {'REGISTER', 'UNDO'}
 
+    def execute(self, context):
+        presets = context.scene.lm_presets
+        presets.rig = None
+        presets.last_setup = ""
+        presets.load_error = ""
+        return {'FINISHED'}
 class LM_OT_clear_lights(bpy.types.Operator):
     """Remove the Presets collection with everything it holds."""
     bl_idname = "light_manager.clear_lights"
@@ -2432,26 +2806,19 @@ class LM_OT_clear_lights(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        coll = bpy.data.collections.get(PRESET_COLLECTION_NAME)
+        coll = _preset_collection(context)
         return coll is not None and len(coll.objects) > 0
 
     def execute(self, context):
-        coll = bpy.data.collections.get(PRESET_COLLECTION_NAME)
+        coll = _preset_collection(context)
         if coll is None or not len(coll.objects):
             self.report({'WARNING'}, "No lights from a LAMPOCHKA preset")
             return {'CANCELLED'}
-        doomed = list(coll.objects)
-        for ob in doomed:
-            bpy.data.objects.remove(ob, do_unlink=True)
-        # collections don't know their users — walk scenes and collections
-        for sc in bpy.data.scenes:
-            if coll.name in sc.collection.children:
-                sc.collection.children.unlink(coll)
-        for other in bpy.data.collections:
-            if coll.name in other.children:
-                other.children.unlink(coll)
-        bpy.data.collections.remove(coll)
-        self.report({'INFO'}, f"Removed {len(doomed)} preset object(s)")
+        count = len(coll.objects)
+        context.scene.lm_presets.rig = None
+        context.scene.lm_presets.last_setup = ""
+        _discard_rig(context.scene, coll)
+        self.report({'INFO'}, f"Removed {count} preset object(s)")
         return {'FINISHED'}
 
 
@@ -2460,7 +2827,7 @@ class LM_OT_preset_install_zip(bpy.types.Operator, ImportHelper):
     layout (library/*.blend + library/thumbs) is flattened automatically."""
     bl_idname = "light_manager.preset_install_zip"
     bl_label = "Install from Zip"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'REGISTER'}
 
     filename_ext = ".zip"
     filter_glob: StringProperty(
@@ -2468,7 +2835,7 @@ class LM_OT_preset_install_zip(bpy.types.Operator, ImportHelper):
         options={'HIDDEN'},
     )
     directory: StringProperty(subtype='DIR_PATH')
-    files: CollectionProperty(type=bpy.types.PropertyGroup)
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement)
 
     @classmethod
     def poll(cls, context):
@@ -2484,18 +2851,14 @@ class LM_OT_preset_install_zip(bpy.types.Operator, ImportHelper):
                 skipped.append(item.name)
                 continue
             pack_name = _safe_filename(os.path.splitext(item.name)[0])
-            dest = os.path.join(base, pack_name)
-            if os.path.isdir(dest):
-                shutil.rmtree(dest)     # reinstalling = replace the package
             try:
-                _extract_package(src, dest)
+                _install_package(src, base, pack_name)
             except Exception as ex:
                 skipped.append("%s (%s)" % (item.name, ex))
                 continue
             installed.append(pack_name)
 
-        global _presets_cache_folder
-        _presets_cache_folder = None    # force the enum rescan
+        _refresh("presets")
 
         if installed:
             msg = "Installed: " + ", ".join(installed)
@@ -2521,8 +2884,59 @@ def _live_preset_base(context):
     return folder if folder and os.path.isdir(folder) else ""
 
 
+_PACKAGE_MARKER = ".lampochka-package-v1"
+
+
+def _managed(folder, name):
+    if (not folder or not name or name.startswith(".") or name != _safe_filename(name)
+            or name.endswith(".") or os.path.basename(name) != name):
+        return False
+    path = os.path.join(folder, name)
+    marker = os.path.join(path, _PACKAGE_MARKER)
+    if os.path.realpath(path) != os.path.join(os.path.realpath(folder), name):
+        return False
+    try:
+        if os.path.islink(marker):
+            return False
+        with open(marker, encoding="utf-8") as fh:
+            return fh.read(512) == "LAMPOCHKA/1 " + name
+    except (OSError, UnicodeError):
+        return False
+
+
+def _archive_package(folder, name):
+    if not _managed(folder, name):
+        raise ValueError("Not a managed package")
+    backup = os.path.join(folder, ".lm-recovery-" + uuid.uuid4().hex)
+    os.rename(os.path.join(folder, name), backup)
+    return backup
+
+
+def _install_package(src, base, name):
+    if (not name or name.startswith(".") or name.endswith(".")
+            or name != _safe_filename(name) or not os.path.isdir(base)):
+        raise ValueError("Invalid package name or folder")
+    dest = os.path.join(base, name)
+    if os.path.lexists(dest) and not _managed(base, name):
+        raise ValueError("Existing unmanaged folder kept")
+    with tempfile.TemporaryDirectory(dir=base, prefix=".lm-install-") as tmp:
+        stage = os.path.join(tmp, "payload")
+        _extract_package(src, stage)
+        if not _scan_presets_catalog(stage):
+            raise ValueError("No readable setup collections")
+        with open(os.path.join(stage, _PACKAGE_MARKER), "x", encoding="utf-8") as fh:
+            fh.write("LAMPOCHKA/1 " + name)
+        backup = _archive_package(base, name) if os.path.lexists(dest) else None
+        try:
+            os.rename(stage, dest)
+        except OSError:
+            if backup:
+                os.rename(backup, dest)
+            raise
+
+
 def _installed_packages(folder):
-    """[(name, blend_count)] for every package sub-folder of folder."""
+    """Only installations explicitly marked by this package manager."""
     packages = []
     try:
         entries = sorted(os.listdir(folder))
@@ -2530,7 +2944,7 @@ def _installed_packages(folder):
         return packages
     for name in entries:
         path = os.path.join(folder, name)
-        if not os.path.isdir(path) or name.startswith('.'):
+        if not _managed(folder, name):
             continue
         try:
             count = sum(1 for f in os.listdir(path)
@@ -2540,16 +2954,20 @@ def _installed_packages(folder):
         packages.append((name, count))
     return packages
 
-
+def _package_rows(folder):
+    now = time.monotonic()
+    cached = _package_listing.get(folder)
+    if cached is None or now - cached[0] > 3.0:
+        _package_listing.clear()
+        _package_listing[folder] = (now, _installed_packages(folder))
+    return _package_listing[folder][1]
 def _invalidate_preset_cache():
     """Force the presets enum to rescan its folder."""
-    global _presets_cache_folder
-    _presets_cache_folder = None
+    _refresh("presets")
 
 
 class LM_OT_preset_package_remove(bpy.types.Operator):
-    """Delete an installed preset package from disk (folder with all its
-    files). Lives in Preferences — too dangerous for the sidebar."""
+    """Move this managed package to a recovery folder on disk."""
     bl_idname = "light_manager.preset_package_remove"
     bl_label = "Remove Package"
     bl_options = {'REGISTER'}
@@ -2560,17 +2978,15 @@ class LM_OT_preset_package_remove(bpy.types.Operator):
     def poll(cls, context):
         return bool(_live_preset_base(context))
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
     def execute(self, context):
         base = _live_preset_base(context)
         name = self.package
-        target = os.path.join(base, name)
-        if (not name or os.path.basename(target) != name
-                or not os.path.isdir(target)):
-            self.report({'ERROR'}, "No such package: " + str(name))
-            return {'CANCELLED'}
         try:
-            shutil.rmtree(target)
-        except OSError as ex:
+            _archive_package(base, name)
+        except (ValueError, OSError) as ex:
             self.report({'ERROR'}, "Remove failed: %s" % ex)
             return {'CANCELLED'}
         _invalidate_preset_cache()
@@ -2579,27 +2995,32 @@ class LM_OT_preset_package_remove(bpy.types.Operator):
 
 
 class LM_OT_preset_package_remove_all(bpy.types.Operator):
-    """Delete ALL installed preset packages from disk. Asks for
-    confirmation."""
+    """Move all managed packages to recovery folders on disk."""
     bl_idname = "light_manager.preset_package_remove_all"
     bl_label = "Remove All Packages"
     bl_options = {'REGISTER'}
 
     @classmethod
     def poll(cls, context):
-        return bool(_installed_packages(_live_preset_base(context)))
+        return bool(_package_rows(_live_preset_base(context)))
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self)
+        return context.window_manager.invoke_props_dialog(self, width=450)
 
+    def draw(self, context):
+        folder = _live_preset_base(context)
+        self.layout.label(text="Move managed packages to recovery folders?")
+        self.layout.label(text=folder)
+        for name, count in _installed_packages(folder):
+            self.layout.label(text=f"{name} ({count})")
     def execute(self, context):
         base = _live_preset_base(context)
         removed = 0
         for name, _ in _installed_packages(base):
             try:
-                shutil.rmtree(os.path.join(base, name))
+                _archive_package(base, name)
                 removed += 1
-            except OSError as ex:
+            except (OSError, ValueError) as ex:
                 self.report({'WARNING'}, "Could not remove %s: %s"
                             % (name, ex))
         if not removed:
@@ -2624,13 +3045,13 @@ class LM_OT_preset_flip(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        coll = bpy.data.collections.get(PRESET_COLLECTION_NAME)
+        coll = _preset_collection(context)
         return (coll is not None
                 and any(getattr(ob, "parent", None) is None
                         for ob in coll.objects))
 
     def execute(self, context):
-        coll = bpy.data.collections.get(PRESET_COLLECTION_NAME)
+        coll = _preset_collection(context)
         roots = [ob for ob in coll.objects
                  if getattr(ob, "parent", None) is None]
         if not roots:
@@ -2673,12 +3094,11 @@ class LM_OT_batch_toggle(bpy.types.Operator):
             except KeyError:
                 pass
             return {'FINISHED'}
+        data = _private_light(ob)
         ob["lm_batch"] = 1
         factor = context.scene.lm_settings.batch_power
-        base = ob.data.get("lm_batch_base")
-        if base is None:
-            base = ob.data.energy
-            ob.data["lm_batch_base"] = base
+        base = data.energy
+        data["lm_batch_base"] = base
         ob.data.energy = base * factor
         return {'FINISHED'}
 
@@ -2713,11 +3133,10 @@ class LM_OT_batch_clear(bpy.types.Operator):
 
     def execute(self, context):
         for ob in _batch_lights(context):
-            for key in ("lm_batch", "lm_batch_base"):
-                try:
-                    del ob[key]
-                except KeyError:
-                    pass
+            for owner, key in ((ob, "lm_batch"), (ob.data, "lm_batch_base")):
+                if owner.get(key) is not None:
+                    del owner[key]
+
         context.scene.lm_settings.batch_power = 1.0
         return {'FINISHED'}
 
@@ -2817,11 +3236,15 @@ class LM_PT_PresetsPanel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         presets = context.scene.lm_presets
-
+        if presets.load_error:
+            layout.label(text=presets.load_error, icon='ERROR')
+        if presets.rig is not None:
+            layout.operator("light_manager.detach_preset", icon='UNLINKED')
         row = layout.row(align=True)
         row.prop(presets, "preset_folder", text="")
         row.operator("light_manager.preset_pick_folder", text="",
                      icon='FILE_FOLDER')
+        row.operator("light_manager.refresh_library", text="", icon="FILE_REFRESH").kind = "presets"
         row.prop(presets, "show_favorites", text="", icon='HEART',
                  toggle=True)
 
@@ -2829,12 +3252,8 @@ class LM_PT_PresetsPanel(bpy.types.Panel):
             layout.label(text="Pick a folder for preset packages",
                          icon='INFO')
             return
-        if not os.path.isdir(presets.preset_folder):
-            layout.label(text="Folder not found: %s"
-                         % _folder_label(presets.preset_folder), icon='ERROR')
+        if not _library_ready(layout, "presets", presets.preset_folder):
             return
-
-        _ = presets.selected_preset
         if not _presets_enum_cache:
             layout.label(text="No setups found — install a package zip",
                          icon='INFO')
@@ -2978,26 +3397,23 @@ def _link_toggle(obj, which, target):
 
 
 def _linking_snapshot(obj):
-    snap = {}
-    for which in ("receiver", "blocker"):
-        holder = _linking_holder(obj)
-        coll = getattr(holder, which + "_collection", None) if holder else None
-        snap[which] = [ob.name for ob in coll.objects] if coll is not None else []
-    return snap
+    holder = _linking_holder(obj)
+    return {key: getattr(holder, key + "_collection", None)
+            for key in ("receiver", "blocker")}
 
 
 def _linking_restore(obj, snap):
-    for which in ("receiver", "blocker"):
-        holder = _linking_holder(obj)
-        coll = getattr(holder, which + "_collection", None) if holder else None
-        if coll is None:
+    holder = _linking_holder(obj)
+    if holder is None:
+        return
+    for key, original in snap.items():
+        attr = key + "_collection"
+        current = getattr(holder, attr)
+        if current == original:
             continue
-        for ob in list(coll.objects):
-            coll.objects.unlink(ob)
-        for name in snap[which]:
-            ob = bpy.data.objects.get(name)
-            if ob is not None:
-                coll.objects.link(ob)
+        setattr(holder, attr, original)
+        if current and not current.users and current.get("lm_link_edit"):
+            bpy.data.collections.remove(current)
 
 
 def _linking_count(obj, which):
@@ -3016,7 +3432,7 @@ class LM_OT_link_pick(bpy.types.Operator):
     """Click objects in the viewport to link/unlink them as receivers or blockers."""
     bl_idname = "light_manager.link_pick"
     bl_label = "Pick Linking Targets"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     mode: EnumProperty(
         name="Mode",
@@ -3036,7 +3452,10 @@ class LM_OT_link_pick(bpy.types.Operator):
         return _has_light_linking(obj)
 
     def invoke(self, context, event):
-        obj = bpy.data.objects.get(self.light_name) or context.active_object
+        name = getattr(self, "light_name", "")
+        obj = context.scene.objects.get(name) if name else context.active_object
+        if obj is None or obj.type != 'LIGHT' or getattr(obj, "library", None):
+            return {'CANCELLED'}
         self._light = obj
         self._which = "receiver" if self.mode == 'RECEIVER' else "blocker"
         self._snapshot = _linking_snapshot(obj)
@@ -3056,6 +3475,15 @@ class LM_OT_link_pick(bpy.types.Operator):
             target = ray[2]
             if target is None or target.type == 'LIGHT' or target == light:
                 return {'RUNNING_MODAL'}
+            # Edit a private copy. Esc simply reinstates the exact original.
+            holder = _linking_holder(light)
+            attr = self._which + "_collection"
+            original = self._snapshot[self._which]
+            if holder and getattr(holder, attr) == original:
+                draft = original.copy() if original else bpy.data.collections.new(
+                    "LM " + self._which + " " + light.name)
+                draft["lm_link_edit"] = True
+                setattr(holder, attr, draft)
             linked = _link_toggle(light, self._which, target)
             word = "linked" if linked else "unlinked"
             self._set_status(context, "%s %s" % (target.name, word))
@@ -3097,7 +3525,7 @@ class LM_OT_link_clear(bpy.types.Operator):
     bl_idname = "light_manager.link_clear"
     bl_label = "Clear Linking"
     bl_options = {'REGISTER', 'UNDO'}
-
+    light_name: StringProperty(options={'SKIP_SAVE'})
     mode: EnumProperty(
         name="Mode",
         items=[
@@ -3115,7 +3543,10 @@ class LM_OT_link_clear(bpy.types.Operator):
                 and _has_light_linking(obj))
 
     def execute(self, context):
-        obj = context.active_object
+        name = getattr(self, "light_name", "")
+        obj = context.scene.objects.get(name) if name else context.active_object
+        if obj is None or obj.type != 'LIGHT' or getattr(obj, "library", None):
+            return {'CANCELLED'}
         whiches = ("receiver", "blocker") if self.mode == 'ALL' else (
             "receiver",) if self.mode == 'RECEIVER' else ("blocker",)
         for which in whiches:
@@ -3123,8 +3554,7 @@ class LM_OT_link_clear(bpy.types.Operator):
             coll = getattr(holder, which + "_collection", None) if holder else None
             if coll is None:
                 continue
-            for ob in list(coll.objects):
-                coll.objects.unlink(ob)
+            setattr(holder, which + "_collection", None)
         return {'FINISHED'}
 
 
@@ -3165,6 +3595,9 @@ class LM_OT_place_toggle(bpy.types.Operator):
             # button released — the running session sees the flag and stops
             obj.lm_place_enable = False
             return {'FINISHED'}
+        if not _selectable(context, obj) or not bpy.ops.object.select_all.poll():
+            self.report({'WARNING'}, "Light is not selectable in this view layer")
+            return {'CANCELLED'}
         obj.lm_place_enable = True
         bpy.ops.object.select_all(action='DESELECT')
         obj.select_set(True)
@@ -3204,7 +3637,12 @@ class LM_OT_place_light(bpy.types.Operator):
         if region is None or rv3d is None:
             return 10.0
         origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, (0, 0))
-        return max(1.0, (self._obj.location - origin).length)
+        return max(1.0, (self._obj.matrix_world.translation - origin).length)
+
+    def _set_world_position(self, position):
+        matrix = self._obj.matrix_world.copy()
+        matrix.translation = position
+        self._obj.matrix_world = matrix
 
     def _move_to_ray(self, context, coord, snap=False, depth_factor=1.0):
         """Free flight along the view ray at the remembered depth.
@@ -3225,10 +3663,10 @@ class LM_OT_place_light(bpy.types.Operator):
                 # hold the light at its Place Offset from the surface
                 # (0.001 minimum keeps it out of z-fighting with the wall)
                 offset = max(0.001, getattr(self._obj, "lm_place_offset", 0.0))
-                self._obj.location = location + normal * offset
+                self._set_world_position(location + normal * offset)
                 return
         self._free_dist = max(0.1, self._free_dist * depth_factor)
-        self._obj.location = origin + direction * self._free_dist
+        self._set_world_position(origin + direction * self._free_dist)
 
     def modal(self, context, event):
         obj = self._obj
@@ -3282,8 +3720,7 @@ class LM_OT_place_light(bpy.types.Operator):
             self._set_status(context)
             return {'RUNNING_MODAL'}
 
-        if self._following and ((event.type == 'LEFTMOUSE' and event.value == 'PRESS')
-                or (event.type == 'RET' and event.value == 'PRESS')):
+        if event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER', 'G'} and event.value == 'PRESS':
             self._set_status(context, False)
             self._following = False
             return {'RUNNING_MODAL'}
@@ -3341,7 +3778,20 @@ class LM_OT_place_light(bpy.types.Operator):
 # ---------------------------------------------------------------------------
 
 def get_scene_lights(context):
-    return [o for o in context.scene.objects if o.type == 'LIGHT']
+    lights = [o for o in context.scene.objects if o.type == 'LIGHT']
+    settings = getattr(context.scene, "lm_settings", None)
+    if getattr(settings, "manual_order", False):
+        slots = settings.lights_slots
+        by_id = {s.runtime_id: i for i, s in enumerate(slots) if s.runtime_id}
+        by_name = {s.name: i for i, s in enumerate(slots)}
+        lights.sort(key=lambda ob: by_id.get(str(getattr(ob, "session_uid", "")),
+                                             by_name.get(ob.name, len(slots))))
+    return lights
+
+
+def _selectable(context, obj):
+    return (context.view_layer.objects.get(obj.name) == obj
+            and not obj.hide_select and obj.visible_get(view_layer=context.view_layer))
 
 
 def get_filtered_lights(context):
@@ -3389,7 +3839,7 @@ def _draw_light_list_row(context, layout, data, item, index):
     then draw empty and bpy.types access raises 'subtype could not be
     generated')."""
     settings = data
-    obj = context.scene.objects.get(item.name) if item.name else None
+    obj = (context.view_layer.objects.get(item.name) or context.scene.objects.get(item.name)) if item.name else None
     if obj is None or obj.type != 'LIGHT':
         layout.label(text=item.name or "?", icon='LIGHT')
         return
@@ -3408,6 +3858,7 @@ def _draw_light_list_row(context, layout, data, item, index):
                           depress=bool(obj.get("lm_batch")))
         op.light_name = obj.name
     else:
+        sub.enabled = _selectable(context, obj)
         sub.operator("light_manager.select_light", text=obj.name,
                      icon=get_light_icon(light)).index = index
 
@@ -3436,7 +3887,9 @@ def _draw_light_list_row(context, layout, data, item, index):
                       else 'RESTRICT_RENDER_ON')
     op.index = index
     # Delete this light (same trash button as in the settings)
-    op = row.operator("light_manager.delete_light_row", text="", icon='TRASH')
+    delete = row.operator("light_manager.delete_light_row", text="", icon='TRASH')
+    delete.index = index
+    delete.light_name = obj.name
     op.index = index
 
 
@@ -3538,7 +3991,7 @@ class LM_PT_MainPanel(bpy.types.Panel):
         # --- Light list: fixed height, internal scroll. The mirror lives
         # in settings.lights_slots and is synced by the depsgraph handler
         # and on file load — never from draw().
-        if not settings.lights_slots and get_scene_lights(context):
+        if not settings.lights_slots:
             layout.label(text="No lights", icon='INFO')
             return
         split = _settings_light_pos(settings)
@@ -3604,11 +4057,13 @@ class LM_PT_MainPanel(bpy.types.Panel):
 
         # Action buttons
         row = box.row(align=True)
-        row.operator("light_manager.duplicate_light", text="", icon='DUPLICATE')
-        row.operator("light_manager.delete_light", text="", icon='TRASH')
+        row.operator("light_manager.duplicate_light", text="", icon='DUPLICATE').light_name = obj.name
+        row.operator("light_manager.delete_light", text="", icon='TRASH').light_name = obj.name
         row.separator()
-        row.operator("light_manager.move_light", text="", icon='TRIA_UP').direction = 'UP'
-        row.operator("light_manager.move_light", text="", icon='TRIA_DOWN').direction = 'DOWN'
+        for direction, icon in (('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN')):
+            move = row.operator("light_manager.move_light", text="", icon=icon)
+            move.direction = direction
+            move.light_name = obj.name
 
 
         # Settings
@@ -3645,10 +4100,12 @@ class LM_PT_MainPanel(bpy.types.Panel):
             sub.enabled = _linking_count(obj, "receiver") > 0
             op = sub.operator("light_manager.link_clear", text="Clear Receivers")
             op.mode = 'RECEIVER'
+            op.light_name = obj.name
             sub = row.row(align=True)
             sub.enabled = _linking_count(obj, "blocker") > 0
             op = sub.operator("light_manager.link_clear", text="Clear Blockers")
             op.mode = 'BLOCKER'
+            op.light_name = obj.name
 
         col.separator()
         col.prop(light, "use_shadow", text="Shadow")
@@ -3733,17 +4190,13 @@ class LM_PT_HDRIPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.prop(hdri, "hdri_folder", text="")
         row.operator("light_manager.hdri_pick_folder", text="", icon='FILE_FOLDER')
+        row.operator("light_manager.refresh_library", text="", icon="FILE_REFRESH").kind = "hdri"
 
         if not hdri.hdri_folder:
             layout.label(text="Pick a folder with .exr / .hdr", icon='INFO')
             return
-        if not os.path.isdir(hdri.hdri_folder):
-            layout.label(text="Folder not found: %s"
-                         % _folder_label(hdri.hdri_folder), icon='ERROR')
+        if not _library_ready(layout, "hdri", hdri.hdri_folder):
             return
-
-        # Trigger enum rebuild if needed, then check what we have
-        _ = hdri.selected_hdri
         if not _hdri_enum_cache:
             layout.label(text="No .exr / .hdr files in folder", icon='INFO')
             return
@@ -3811,17 +4264,13 @@ class LM_PT_IESPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.prop(ies, "ies_folder", text="")
         row.operator("light_manager.ies_pick_folder", text="", icon='FILE_FOLDER')
+        row.operator("light_manager.refresh_library", text="", icon="FILE_REFRESH").kind = "ies"
 
         if not ies.ies_folder:
             layout.label(text="Pick a folder with .ies", icon='INFO')
             return
-        if not os.path.isdir(ies.ies_folder):
-            layout.label(text="Folder not found: %s"
-                         % _folder_label(ies.ies_folder), icon='ERROR')
+        if not _library_ready(layout, "ies", ies.ies_folder):
             return
-
-        # Trigger enum rebuild if needed, then check what we have
-        _ = ies.selected_ies
         if not _ies_enum_cache:
             layout.label(text="No .ies files in folder", icon='INFO')
             return
@@ -3848,7 +4297,8 @@ class LM_PT_IESPanel(bpy.types.Panel):
         col.operator("light_manager.ies_apply", icon='LIGHT')
         col.operator("light_manager.ies_remove", text="Remove IES", icon='X')
 
-        if light is not None and light.node_tree is not None                 and light.node_tree.nodes.get('LM IES') is not None:
+        if (light is not None and light.node_tree is not None
+                and _owned(light.node_tree.nodes, 'LM IES') is not None):
             col = layout.column(align=True)
             col.label(text="IES settings (per light):")
             col.prop(light, "lm_ies_power")
@@ -3871,6 +4321,9 @@ class LM_OT_select_light(bpy.types.Operator):
         lights = get_scene_lights(context)
         if 0 <= self.index < len(lights):
             obj = lights[self.index]
+            if not _selectable(context, obj) or not bpy.ops.object.select_all.poll():
+                self.report({'WARNING'}, "Light is not selectable in this view layer")
+                return {'CANCELLED'}
             settings = context.scene.lm_settings
             # Remember if settings were open
             had_settings_open = bool(settings.settings_light)
@@ -3883,7 +4336,20 @@ class LM_OT_select_light(bpy.types.Operator):
                 settings.settings_light = obj.name
             else:
                 settings.settings_light = ""
-        return {'FINISHED'}
+            return {'FINISHED'}
+        return {'CANCELLED'}
+
+
+def _restore_solo(lights):
+    """Restore every saved light even if the solo target was deleted externally."""
+    for ob in lights:
+        for key, attr in (("lm_solo_v", "hide_viewport"), ("lm_solo_r", "hide_render")):
+            value = ob.get(key)
+            if value is not None:
+                setattr(ob, attr, bool(value))
+                del ob[key]
+        if ob.get("lm_solo_active"):
+            del ob["lm_solo_active"]
 
 
 class LM_OT_solo_light(bpy.types.Operator):
@@ -3895,27 +4361,6 @@ class LM_OT_solo_light(bpy.types.Operator):
 
     light_name: StringProperty()
 
-    @staticmethod
-    def _restore(context):
-        lights = get_scene_lights(context)
-        for ob in lights:
-            if ob.get("lm_solo_active"):
-                for other in lights:
-                    if other is ob:
-                        continue
-                    for key, attr in (("lm_solo_v", "hide_viewport"),
-                                      ("lm_solo_r", "hide_render")):
-                        value = other.get(key)
-                        if value is not None:
-                            setattr(other, attr, value)
-                            try:
-                                del other[key]
-                            except KeyError:
-                                pass
-                try:
-                    del ob["lm_solo_active"]
-                except KeyError:
-                    pass
 
     def execute(self, context):
         lights = get_scene_lights(context)
@@ -3924,15 +4369,19 @@ class LM_OT_solo_light(bpy.types.Operator):
             self.report({'ERROR'}, "No such light: " + self.light_name)
             return {'CANCELLED'}
         was_solo = bool(target.get("lm_solo_active"))
-        self._restore(context)
+        if any(getattr(ob, "library", None) for ob in lights):
+            self.report({'WARNING'}, "Solo requires editable lights")
+            return {'CANCELLED'}
+        _restore_solo(lights)
+        settings = getattr(context.scene, "lm_settings", None)
+        if settings is not None:
+            settings.solo_pending = not was_solo
         if not was_solo:
             for ob in lights:
-                if ob is target:
-                    continue
                 ob["lm_solo_v"] = ob.hide_viewport
                 ob["lm_solo_r"] = ob.hide_render
-                ob.hide_viewport = True
-                ob.hide_render = True
+                ob.hide_viewport = ob != target
+                ob.hide_render = ob != target
             target["lm_solo_active"] = 1
             self.report({'INFO'}, "Solo: " + target.name)
         else:
@@ -3950,7 +4399,7 @@ class LM_OT_cycle_select(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return len(get_scene_lights(context)) > 1
+        return len(context.scene.lm_settings.lights_slots) > 1
 
     def execute(self, context):
         lights = get_scene_lights(context)
@@ -3962,8 +4411,11 @@ class LM_OT_cycle_select(bpy.types.Operator):
             idx = lights.index(active)
         except ValueError:
             idx = settings.selected_index
-        new = (idx + self.direction) % len(lights)
-        return bpy.ops.light_manager.select_light('EXEC_DEFAULT', index=new)
+        for step in range(1, len(lights) + 1):
+            new = (idx + step * self.direction) % len(lights)
+            if _selectable(context, lights[new]):
+                return bpy.ops.light_manager.select_light('EXEC_DEFAULT', index=new)
+        return {'CANCELLED'}
 
 
 def _aim_light(ob, location, normal):
@@ -4195,10 +4647,19 @@ class LM_OT_delete_light(bpy.types.Operator):
     bl_label = "Delete Light"
     bl_options = {'REGISTER', 'UNDO'}
 
+    light_name: StringProperty(options={'SKIP_SAVE'})
+
     def execute(self, context):
-        obj = context.active_object
-        if obj and obj.type == 'LIGHT':
-            bpy.data.objects.remove(obj, do_unlink=True)
+        obj = (context.scene.objects.get(self.light_name)
+               if self.light_name else context.active_object)
+        if obj is None or obj.type != 'LIGHT' or obj.library:
+            return {'CANCELLED'}
+        if len(obj.users_scene) > 1:
+            self.report({'WARNING'}, "Light belongs to multiple scenes")
+            return {'CANCELLED'}
+        if obj.get("lm_solo_active"):
+            _restore_solo(get_scene_lights(context))
+        bpy.data.objects.remove(obj, do_unlink=True)
         return {'FINISHED'}
 
 
@@ -4209,16 +4670,24 @@ class LM_OT_delete_light_row(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     index: IntProperty()
-
+    light_name: StringProperty(options={'SKIP_SAVE'})
     def execute(self, context):
         lights = get_scene_lights(context)
         if 0 <= self.index < len(lights):
             obj = lights[self.index]
+            if getattr(self, "light_name", "") and self.light_name != obj.name:
+                self.report({'WARNING'}, "Light list changed. Select the row again")
+                return {'CANCELLED'}
+            if getattr(obj, "library", None) or len(getattr(obj, "users_scene", ())) > 1:
+                self.report({'WARNING'}, "Linked or shared light kept")
+                return {'CANCELLED'}
             settings = context.scene.lm_settings
             if settings.settings_light == obj.name:
                 settings.settings_light = ""
             if settings.selected_index >= len(lights) - 1:
                 settings.selected_index = -1
+            if obj.get("lm_solo_active"):
+                _restore_solo(get_scene_lights(context))
             bpy.data.objects.remove(obj, do_unlink=True)
         return {'FINISHED'}
 
@@ -4229,10 +4698,14 @@ class LM_OT_duplicate_light(bpy.types.Operator):
     bl_label = "Duplicate Light"
     bl_options = {'REGISTER', 'UNDO'}
 
+    light_name: StringProperty(options={'SKIP_SAVE'})
+
     def execute(self, context):
-        obj = context.active_object
-        if not obj or obj.type != 'LIGHT':
+        obj = (context.scene.objects.get(self.light_name)
+               if self.light_name else context.active_object)
+        if obj is None or obj.type != 'LIGHT' or obj.library:
             return {'CANCELLED'}
+
         new_obj = obj.copy()
         if obj.data:
             new_obj.data = obj.data.copy()
@@ -4254,16 +4727,21 @@ class LM_OT_move_light(bpy.types.Operator):
         items=[('UP', "Up", "Move up"), ('DOWN', "Down", "Move down")],
         default='UP',
     )
-
+    light_name: StringProperty(options={'SKIP_SAVE'})
     def execute(self, context):
         lights = get_scene_lights(context)
-        idx = context.scene.lm_settings.selected_index
-        if self.direction == 'UP' and idx > 0:
-            lights[idx].name, lights[idx - 1].name = lights[idx - 1].name, lights[idx].name
-            context.scene.lm_settings.selected_index -= 1
-        elif self.direction == 'DOWN' and idx < len(lights) - 1:
-            lights[idx].name, lights[idx + 1].name = lights[idx + 1].name, lights[idx].name
-            context.scene.lm_settings.selected_index += 1
+        settings = context.scene.lm_settings
+        idx = settings.selected_index
+        if self.light_name:
+            idx = next((i for i, ob in enumerate(lights) if ob.name == self.light_name), -1)
+        dest = idx + (-1 if self.direction == 'UP' else 1)
+        if not (0 <= idx < len(lights) and 0 <= dest < len(lights)):
+            return {'CANCELLED'}
+        lights.insert(dest, lights.pop(idx))
+        settings.manual_order = True
+        _sync_light_slots(settings, lights)
+        _reset_light_cache()
+        settings.selected_index = dest
         return {'FINISHED'}
 
 
@@ -4465,40 +4943,36 @@ class LM_OT_hdri_clear(bpy.types.Operator):
         if world is None or not world.use_nodes:
             return {'FINISHED'}
 
+        if world.users > 1 or world.library:
+            if _owned(world.node_tree.nodes, "LM Background") is None:
+                return {'FINISHED'}
+            world = world.copy()
+            context.scene.world = world
         nodes = world.node_tree.nodes
         links = world.node_tree.links
-
-        # Remove the environment chain (own mapping only, by marker name)
+        bg = _owned(nodes, "LM Background")
+        if bg is None:
+            return {'FINISHED'}
+        restore_nodes = bg.get("lm_was_nodes", True)
+        switch = _owned(nodes, "LM World Switch")
+        if switch and switch.inputs[1].is_linked:
+            source = switch.inputs[1].links[0].from_socket
+            for link in list(switch.outputs[0].links):
+                links.new(source, link.to_socket)
+        if bg.get("lm_empty_world"):
+            del bg["lm_role"]
+            bg.inputs['Color'].default_value = (0, 0, 0, 1)
+            bg.inputs['Strength'].default_value = 0.0
         for node in list(nodes):
-            if (node.type == 'TEX_ENVIRONMENT'
-                    or node.name in ('HDRI Mapping', LM_CAM_MIX, LM_CAM_PATH)):
+            if node.get("lm_role") in ("LM World Switch", "LM Background",
+                    "LM Environment", "LM Coordinates", "HDRI Mapping",
+                    LM_CAM_MIX, LM_CAM_PATH):
                 nodes.remove(node)
-
-        # Drop texture coordinate nodes left without links
-        for node in list(nodes):
-            if node.type == 'TEX_COORD' and not any(out.links for out in node.outputs):
-                nodes.remove(node)
-
-        # Make sure a plain background remains, linked to the output
-        background = next((n for n in nodes if n.type == 'BACKGROUND'), None)
-        output = next((n for n in nodes if n.type == 'OUTPUT_WORLD'), None)
-        if background is None:
-            background = nodes.new('ShaderNodeBackground')
-            background.location = (-200, 0)
-        if output is None:
-            output = nodes.new('ShaderNodeOutputWorld')
-            output.location = (0, 0)
-        links.new(background.outputs['Background'], output.inputs['Surface'])
-        # Panel: strength back to its default, so the next Apply HDRI
-        # comes in at full strength.  These writes fire update callbacks
-        # (update_hdri_power stamps power into the first Background node),
-        # so they must happen BEFORE the final pitch-black write below.
         hdri = context.scene.lm_hdri
-        hdri.rotation = (0.0, 0.0, 0.0)
+        hdri.rotation = (0, 0, 0)
         hdri.power = 1.0
-        # "no environment": pitch black, zero strength
-        background.inputs['Color'].default_value = (0.0, 0.0, 0.0, 1.0)
-        background.inputs['Strength'].default_value = 0.0
+        if not restore_nodes:
+            world.use_nodes = False
 
         self.report({'INFO'}, "HDRI cleared")
         return {'FINISHED'}
@@ -4533,28 +5007,32 @@ def _ies_sync(light):
         return
     nodes = light.node_tree.nodes
     links = light.node_tree.links
-    node_ies = nodes.get('LM IES')
+    node_ies = _owned(nodes, 'LM IES')
     emission = next((n for n in nodes if n.type == 'EMISSION'), None)
     if node_ies is None or node_ies.type != 'TEX_IES' or emission is None:
         return
-    mul = nodes.get(LM_IES_POWER)
+    mul = _owned(nodes, LM_IES_POWER)
     if mul is None or mul.type != 'MATH' or mul.operation != 'MULTIPLY':
         if mul is not None:
             nodes.remove(mul)
         mul = nodes.new('ShaderNodeMath')
-        mul.name = LM_IES_POWER
+        _mark(mul, LM_IES_POWER)
         mul.label = LM_IES_POWER
         mul.operation = 'MULTIPLY'
         mul.location = (node_ies.location.x + 140, node_ies.location.y)
-    mix = nodes.get(LM_IES_MIX)
+    mix = _owned(nodes, LM_IES_MIX)
     if mix is None or mix.type != 'MIX' or mix.data_type != 'FLOAT':
         if mix is not None:
             nodes.remove(mix)
         mix = nodes.new('ShaderNodeMix')
-        mix.name = LM_IES_MIX
+        _mark(mix, LM_IES_MIX)
         mix.label = LM_IES_MIX
         mix.data_type = 'FLOAT'
-        mix.location = (node_ies.location.x + 300, node_ies.location.y)
+        mix.location = (emission.location.x - 150, emission.location.y)
+        strength = emission.inputs['Strength']
+        if strength.is_linked:
+            links.new(strength.links[0].from_socket, _sock(mix.inputs, 'A'))
+        links.new(_sock(mix.outputs, 'Result'), strength)
     links.new(node_ies.outputs['Fac'], mul.inputs[0])
     mul.inputs[1].default_value = float(_gprop(light, "lm_ies_power"))
     # float sockets are addressed by type: 'Factor'/'A'/'B' names repeat
@@ -4562,7 +5040,7 @@ def _ies_sync(light):
     _sock(mix.inputs, 'Factor').default_value = float(_gprop(light, "lm_ies_mix"))
     _sock(mix.inputs, 'A').default_value = 1.0  # uniform fallback
     links.new(mul.outputs[0], _sock(mix.inputs, 'B'))
-    links.new(_sock(mix.outputs, 'Result'), emission.inputs['Strength'])
+
 
 
 def _ies_prop_update(self, context):
@@ -4571,11 +5049,12 @@ def _ies_prop_update(self, context):
 
 def _lm_apply_ies(light, filepath):
     """Swap or build the 'LM IES' node chain on this light data."""
+    was_nodes = light.use_nodes
     light.use_nodes = True
     nodes = light.node_tree.nodes
     links = light.node_tree.links
 
-    existing = nodes.get('LM IES')
+    existing = _owned(nodes, 'LM IES')
     if existing is not None and existing.type == 'TEX_IES':
         # Light already has our IES setup — swap the file only
         existing.filepath = filepath
@@ -4587,12 +5066,14 @@ def _lm_apply_ies(light, filepath):
 
     if emission is None or output is None:
         # No usable chain — build a clean IES setup
-        nodes.clear()
+        if len(nodes):
+            light.use_nodes = was_nodes
+            return False
         node_ies = nodes.new('ShaderNodeTexIES')
         emission = nodes.new('ShaderNodeEmission')
         output = nodes.new('ShaderNodeOutputLight')
 
-        node_ies.name = 'LM IES'
+        _mark(node_ies, 'LM IES')
         node_ies.label = 'LM IES'
         node_ies.mode = 'EXTERNAL'
         node_ies.filepath = filepath
@@ -4605,7 +5086,7 @@ def _lm_apply_ies(light, filepath):
     else:
         # Existing Emission chain — insert the IES node before Strength
         node_ies = nodes.new('ShaderNodeTexIES')
-        node_ies.name = 'LM IES'
+        _mark(node_ies, 'LM IES')
         node_ies.label = 'LM IES'
         node_ies.mode = 'EXTERNAL'
         node_ies.filepath = filepath
@@ -4632,7 +5113,9 @@ class LM_OT_ies_apply(bpy.types.Operator):
             self.report({'ERROR'}, "No valid IES selected")
             return {'CANCELLED'}
 
-        _lm_apply_ies(context.active_object.data, filepath)
+        if _lm_apply_ies(_private_light(context.active_object), filepath) is False:
+            self.report({'WARNING'}, "Custom light shader kept. An Emission and Output are required")
+            return {'CANCELLED'}
         self.report({'INFO'}, "IES applied: " + os.path.basename(filepath))
         return {'FINISHED'}
 
@@ -4649,13 +5132,20 @@ class LM_OT_ies_remove(bpy.types.Operator):
         return obj is not None and obj.type == 'LIGHT'
 
     def execute(self, context):
-        light = context.active_object.data
+        light = _private_light(context.active_object)
         if not light.use_nodes or light.node_tree is None:
             return {'FINISHED'}
         nodes = light.node_tree.nodes
+        mix = _owned(nodes, LM_IES_MIX)
+        if mix is None:
+            return {'FINISHED'}
+        original = _sock(mix.inputs, 'A')
+        if original.is_linked:
+            source = original.links[0].from_socket
+            for link in list(_sock(mix.outputs, 'Result').links):
+                light.node_tree.links.new(source, link.to_socket)
         for node in list(nodes):
-            if (node.type == 'TEX_IES'
-                    or node.name in (LM_IES_POWER, LM_IES_MIX)):
+            if node.get("lm_role") in ('LM IES', LM_IES_POWER, LM_IES_MIX):
                 nodes.remove(node)
         for attr, default in IES_PROP_DEFAULTS.items():
             try:
@@ -4670,6 +5160,7 @@ class LM_OT_ies_remove(bpy.types.Operator):
 # ---------------------------------------------------------------------------
 
 classes = (
+    LM_OT_refresh_library,
     LM_FavoriteSlot,
     LM_LightSlot,
     LM_SceneSettings,
@@ -4722,6 +5213,7 @@ classes = (
     LM_OT_preset_install_zip,
     LM_OT_preset_package_remove,
     LM_OT_preset_package_remove_all,
+    LM_OT_detach_preset,
     LM_OT_clear_lights,
     LM_OT_link_pick,
     LM_OT_link_clear,
@@ -4755,8 +5247,7 @@ def register():
         _scene = getattr(bpy.context, "scene", None)
         if (_scene is not None and hasattr(_scene, "lm_settings")
                 and hasattr(_scene.lm_settings, "lights_slots")):
-            _sync_light_slots(_scene.lm_settings,
-                              [o for o in _scene.objects if o.type == 'LIGHT'])
+            _sync_light_slots(_scene.lm_settings, get_scene_lights(bpy.context))
     except Exception:
         pass
     # Same for library folders when enabled on an already-open file
@@ -4837,7 +5328,9 @@ def register():
     # Sun animation: re-aim on frame changes
     if sun_frame_handler not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(sun_frame_handler)
-    previews = getattr(bpy.utils, "previews", None)  # absent in background mode
+    previews = getattr(bpy.utils, "previews", None)
+    if previews is None and _interactive():
+        from bpy.utils import previews
     if previews is not None:
         if _hdri_pcoll is None:
             _hdri_pcoll = previews.new()
@@ -4849,13 +5342,28 @@ def register():
             _presets_pcoll = previews.new()
     # Shift+RMB HDRI rotation keymap (always on, operator poll gates the toggle)
     register_shift_rmb_keymap()
+    _reset_light_cache()
+    for event in ("undo_post", "redo_post"):
+        handlers = getattr(bpy.app.handlers, event, None)
+        if handlers is not None and _reset_light_cache not in handlers:
+            handlers.append(_reset_light_cache)
+    if _interactive() and not bpy.app.timers.is_registered(_maintain):
+        bpy.app.timers.register(_maintain, first_interval=0.15, persistent=True)
     if update_checker is not None:
         update_checker.register()
 
 
 def unregister():
     global _hdri_pcoll, _ies_pcoll, _gobo_pcoll, _presets_pcoll
-    # Remove the Shift+RMB keymap
+    if hasattr(bpy.app, "timers") and bpy.app.timers.is_registered(_maintain):
+        bpy.app.timers.unregister(_maintain)
+    for event in ("undo_post", "redo_post"):
+        handlers = getattr(bpy.app.handlers, event, None)
+        if handlers is not None and _reset_light_cache in handlers:
+            handlers.remove(_reset_light_cache)
+    _reset_light_cache()
+    _reset_browsers()
+    _indexed_names.cache_clear()
     unregister_shift_rmb_keymap()
     if update_checker is not None:
         update_checker.unregister()
@@ -4881,7 +5389,7 @@ def unregister():
     _ies_enum_cache.clear()
     _gobo_enum_cache.clear()
     _presets_enum_cache.clear()
-    global _hdri_cache_folder, _ies_cache_folder, _gobo_cache_folder
+    global _hdri_cache_folder, _ies_cache_folder, _gobo_cache_folder, _presets_cache_folder
     _hdri_cache_folder = None
     _ies_cache_folder = None
     _gobo_cache_folder = None

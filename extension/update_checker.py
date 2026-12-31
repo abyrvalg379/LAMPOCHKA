@@ -25,6 +25,7 @@ _API_URL = f"https://api.github.com/repos/{_REPO}/releases/latest"
 _DAY = 24 * 3600
 
 _busy = False
+_pending = None
 
 
 def _prefs():
@@ -101,9 +102,15 @@ def start_check(silent=False):
     silent=True (the daily auto-check) never touches the button state or the
     result line — it only raises the panel badge when an update exists.
     """
-    global _busy
+    global _busy, _pending
     prefs = _prefs()
     if prefs is None or _busy:
+        return
+    if not getattr(bpy.app, "online_access", False):
+        prefs.update_checking = False
+        if not silent:
+            prefs.update_result = "Online access disabled in Blender"
+            prefs.update_url = ""
         return
     _busy = True
     if not silent:
@@ -118,14 +125,15 @@ def start_check(silent=False):
             box["error"] = str(e)
         box["done"] = True
 
-    threading.Thread(target=worker, daemon=True).start()
-
     def poll():
-        global _busy
+        global _busy, _pending
         if not box["done"]:
             return 0.2
         _busy = False
+        _pending = None
         prefs = _prefs()
+        if prefs is not None:
+            prefs.update_checking = False
         if prefs is not None and not box["error"]:
             _write_stamp()
             if _parse_tag(box["tag"]) > _local_version_tuple():
@@ -141,7 +149,16 @@ def start_check(silent=False):
             print(f"[LAMPOCHKA] update check failed: {box['error']}")
         return None  # unregister
 
-    bpy.app.timers.register(poll, first_interval=0.2)
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+        bpy.app.timers.register(poll, first_interval=0.2, persistent=True)
+        _pending = poll
+    except Exception as exc:
+        _busy = False
+        prefs.update_checking = False
+        if not silent:
+            prefs.update_result = "Check failed"
+        print("[LAMPOCHKA] Cannot schedule update check:", exc)
 
 
 def _auto_tick():
@@ -200,11 +217,24 @@ classes = (LM_OT_check_updates, LM_OT_open_releases)
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    prefs = _prefs()
+    if prefs is not None and not _busy:
+        prefs.update_checking = False
+        if prefs.update_result == "Checking...":
+            prefs.update_result = ""
     if not bpy.app.timers.is_registered(_auto_tick):
-        bpy.app.timers.register(_auto_tick, first_interval=10.0)
+        bpy.app.timers.register(_auto_tick, first_interval=10.0, persistent=True)
 
 
 def unregister():
+    global _busy, _pending
+    if _pending and bpy.app.timers.is_registered(_pending):
+        bpy.app.timers.unregister(_pending)
+    _pending = None
+    _busy = False
+    prefs = _prefs()
+    if prefs is not None:
+        prefs.update_checking = False
     if bpy.app.timers.is_registered(_auto_tick):
         bpy.app.timers.unregister(_auto_tick)
     for cls in reversed(classes):

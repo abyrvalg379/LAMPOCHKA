@@ -12,6 +12,18 @@ Blender addon for managing all lights in the scene from a single panel — plus 
 
 ---
 
+### Changes in 3.5.4
+
+Light transforms skip repeated scene scans and directory checks. HDRI, IES, Gobo and Presets load in steps. Use Refresh after replacing .blend files with identical size and timestamp. Clear Lights also releases unused dependencies imported by this version.
+
+### Changes in 3.5.3
+
+- Up and Down reorder scene rows without renaming lights. Cycling skips unavailable View Layer objects.
+- Solo reveals the target temporarily and restores visibility when it is deleted. Clear Batch keeps the tuned power. Joining a batch makes shared Light data single-user.
+- North Offset follows Blender angle units. Existing values and keys are preserved. Check older scenes with manual compensation for the previous offset error. Time uses decimal hours. Sky Sync uses the owning scene and copies a shared World when needed.
+- Placement respects parent transforms. G accepts the position and the next G restarts placement. Preset rotation preserves the first root pivot.
+- Unavailable folders no longer replace the last valid directory. Update checks respect Blender online access.
+
 Instead of searching for lights in the Outliner or switching between objects, you get a dedicated panel with instant access to every light's settings — color, power, shadow, type-specific parameters, and transforms.
 
 ## Features
@@ -67,7 +79,7 @@ Instead of searching for lights in the Outliner or switching between objects, yo
 - **Apply HDRI** — builds the world node setup (TexCoord → Mapping → Environment → Background) in one click
 - If the world already has an environment setup, only the image is swapped — existing nodes are not destroyed
 - **Hide from Camera (v2.4)** — show a flat color to the camera instead of the HDRI (black by default) while lighting and reflections keep the HDRI; handy for rendering on a clean plate with real lighting
-- **Clear HDRI** — removes the HDRI node chain and leaves a pitch-black Background with zero strength (no environment light); rotation resets and the panel strength returns to its default 1, so the next HDRI applies at full power
+- **Clear HDRI** restores the original World surface connection and removes the managed HDRI branch.
 - **Rotation** — rotate the environment (Z for turntable-style spin, X/Y for tilt)
 - **Strength** — environment intensity, live update
 - **Rotate: Shift+RMB** — toggle; when enabled, drag with **Shift + Right Mouse** in the viewport to spin the HDRI around Z. Ctrl+Z undoes the whole drag. The toggle is always off in a fresh session (resets on every file load) so the default navigation is never hijacked unexpectedly
@@ -107,8 +119,8 @@ In a small config file outside Blender's preferences: `%APPDATA%\LAMPOCHKA\confi
 - **Pivot Rotation Z** — rotate the applied preset around its parent empty on the world Z axis; returning the slider to zero restores the authored orientation
 - **Favorites** — mark setups with the ♥ next to the setup name; the heart toggle in the panel header switches the carousel between all setups and favorites only (stored in preferences, survives library moves)
 - **Apply** — re-applies the selected setup on demand
-- **Clear Lights** — removes all objects that came from a LAMPOCHKA preset
-- **Preferences → Installed Preset Packages** — every installed package with its blend count and a remove button per package, plus *Remove All Packages* (with confirmation). Lives in Preferences only — too dangerous for the sidebar
+- **Clear Lights** removes the private rig in the current scene. **Keep Lights and Detach** leaves it in place and releases it from preset management. Shared and mixed collections are protected.
+- **Installed Preset Packages** manages packages marked by 3.5.2 or later. Removal and replacement move the old folder to .lm-recovery-* beside the package. Restore by renaming it to the original name recorded in .lampochka-package-v1 when the destination is free. Legacy libraries remain readable. Save Setup requires a new file name. Unmarked nodes and collections from earlier versions are preserved.
 - Unresolved image textures (a package installed without its `textures/` folder) are reported on apply instead of failing silently
 
 ### Interactive Placement (v3)

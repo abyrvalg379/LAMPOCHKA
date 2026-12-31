@@ -215,6 +215,7 @@ def st_hdri_browser():
     items = m.hdri_enum_items(scene.lm_hdri, bpy.context)
     expect(not m._hdri_enum_cache or items, "enum cache inconsistent")
     world = scene.world
+    original = {(e.from_node.name, e.to_node.name) for e in world.node_tree.links}
     rv = m._hdri_apply_image(bpy.context, exr)
     expect(rv == {'FINISHED'}, f"apply failed: {rv}")
     env = [n for n in world.node_tree.nodes if n.type == 'TEX_ENVIRONMENT']
@@ -226,8 +227,8 @@ def st_hdri_browser():
     # that matters is the one wired to the world output
     bg = next(n for n in world.node_tree.nodes
               if n.type == 'BACKGROUND' and n.outputs['Background'].is_linked)
-    expect(bg.inputs['Strength'].default_value == 0.0,
-           "clear did not black out the world")
+    expect(original == {(e.from_node.name, e.to_node.name) for e in world.node_tree.links},
+           "clear changed the original world")
     scene.lm_hdri.hdri_folder = ""
     return "apply / hide-from-camera / clear"
 
@@ -316,12 +317,13 @@ def st_presets():
     expect(abs(applied[0].data.energy - energy0) < 1e-4,
            "intensity restore wrong")
 
-    scene.lm_presets.preset_rotation_z = 1.5707963  # 90 deg
     roots = [o for o in presets_coll.objects if o.parent is None]
     pivot = next(o for o in roots if o.name.startswith("SmokePivot"))
     x0, y0 = pivot.matrix_world.translation.x, pivot.matrix_world.translation.y
-    expect(abs(pivot.matrix_world.translation.x - (-y0)) < 1e-3
-           and abs(pivot.matrix_world.translation.y - x0) < 1e-3,
+    original = pivot.matrix_world.copy()
+    scene.lm_presets.preset_rotation_z = 1.5707963
+    expect((pivot.matrix_world.translation - original.translation).length < 1e-4
+           and abs(pivot.matrix_world.to_euler().z - 1.5707963) < 1e-4,
            f"90 deg rotation wrong: {(x0, y0)} -> "
            f"{tuple(pivot.matrix_world.translation)}")
     scene.lm_presets.preset_rotation_z = 0.0

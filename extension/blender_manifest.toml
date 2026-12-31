@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "lampochka"
-version = "3.5.1"
+version = "3.5.4"
 name = "LAMPOCHKA"
 tagline = "Manage all lights and HDRI environments in the scene"
 maintainer = "Maksim Kovalev <maksim@example.com>"
@@ -12,4 +12,5 @@ blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Read light presets and HDRI files from disk"
+files = "Read and save light presets, library paths and HDRI assets"
+network = "Check GitHub for new releases when online access is enabled"

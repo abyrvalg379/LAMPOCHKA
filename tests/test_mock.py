@@ -86,6 +86,15 @@ class FakeVector2:
 
 
 class FakeNode:
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+    def __delitem__(self, key):
+        delattr(self, key)
+
     def __init__(self, ntype, name=None):
         self.type = ntype
         self.name = name or ntype
@@ -282,6 +291,8 @@ bpy = types.ModuleType("bpy")
 bpy.__path__ = []  # package-style so "from bpy.props import ..." resolves
 bpy.types = types.ModuleType("bpy.types")
 bpy.types.PropertyGroup = type("PropertyGroup", (), {})
+bpy.types.Collection = object
+bpy.types.OperatorFileListElement = object
 bpy.types.Panel = type("Panel", (), {})
 bpy.types.Operator = type("Operator", (), {})
 bpy.types.Scene = type("Scene", (), {})
@@ -358,6 +369,10 @@ mathutils.Vector = FakeVec
 
 class FakeMatrix:
     @staticmethod
+    def Translation(pivot):
+        return FakeMat()
+
+    @staticmethod
     def Rotation(angle, size, axis):
         m = FakeMat()
         m.angle = angle
@@ -365,6 +380,7 @@ class FakeMatrix:
 
 
 class FakeMat:
+    translation = types.SimpleNamespace(copy=lambda: 0.0)
     angle = 0.0
 
     def __matmul__(self, other):
@@ -448,9 +464,12 @@ class FakeObjCollection:
         return len(self._items)
 
 
-class FakeColl:
+class FakeColl(FakeObj):
     def __init__(self, name):
         self.name = name
+        self._props = {}
+        self.users = 1
+        self.library = None
         self.objects = FakeObjCollection()
         self.users_collection = []  # scenes/collections linking this coll
         self.children = FakeObjCollection()
@@ -541,6 +560,10 @@ check("enum: rebuild after clear", len(items2) == 2 and pcoll.loaded)
 mapping_node = FakeNode("MAPPING", "HDRI Mapping")
 bg_node = FakeNode("BACKGROUND")
 _world.use_nodes = True
+_world.users = 1
+_world.library = None
+ns["_mark"](mapping_node, "HDRI Mapping")
+ns["_mark"](bg_node, "LM Background")
 _world.node_tree.nodes.extend([mapping_node, bg_node])
 
 ns["update_hdri_rotation"](types.SimpleNamespace(rotation=(0, 0, 1.57)), bpy.context)
@@ -978,13 +1001,13 @@ with open(cfg_file, encoding="utf-8") as fh:
 check("remember stores folder under hdri key", saved.get("hdri") == hdri_lib)
 check("remember updates prefs", _prefs.hdri_folder == hdri_lib)
 
-# a dead folder goes to the config but not to the prefs
+# a dead folder must not replace a working path
 _prefs.hdri_folder = ""
 ns["_remember_folder"]("hdri", "Z:/not/mounted/yet")
 with open(cfg_file, encoding="utf-8") as fh:
     saved = json.load(fh).get("last_folders", {})
-check("remember keeps dead folder in config",
-      saved.get("hdri") == "Z:/not/mounted/yet")
+check("remember keeps last valid folder in config",
+      saved.get("hdri") == hdri_lib)
 check("remember does not write dead folder to prefs", _prefs.hdri_folder == "")
 
 # an empty folder is ignored
@@ -1503,8 +1526,11 @@ ns["_link_toggle"](ll_obj, "receiver", floor)
 check("linking: count", ns["_linking_count"](ll_obj, "receiver") == 2)
 
 snap = ns["_linking_snapshot"](ll_obj)
+draft = _coll_store.new("Draft")
+draft["lm_link_edit"] = True
+ll_light.light_linking.receiver_collection = draft
 ns["_link_toggle"](ll_obj, "receiver", _objects_db["Actor"])
-check("linking: snapshot holds state", len(snap["receiver"]) == 2)
+check("linking: snapshot holds state", len(snap["receiver"].objects) == 2)
 ns["_linking_restore"](ll_obj, snap)
 check("linking: restore rolls back", ns["_linking_count"](ll_obj, "receiver") == 2
       and ll_light.light_linking.receiver_collection.objects.get("Actor") is None)
@@ -1600,6 +1626,22 @@ cl_scene.collection.children.link(cl_coll)
 bpy.data.scenes = [cl_scene]
 bpy.context = types.SimpleNamespace(scene=cl_scene)
 
+def own_rig(scene, coll):
+    scene.lm_presets = types.SimpleNamespace(rig=coll)
+    coll["lm_rig_id"] = "mock"
+    for ob in coll.objects:
+        ob["lm_preset"] = "mock"
+        ob["lm_member_id"] = ob.name
+        ob.users_collection = [coll]
+        ob.library = None
+        ob.users = 0
+        if ob.type == "LIGHT" and not ob.data:
+            ob.data = types.SimpleNamespace()
+        if ob.type == "LIGHT":
+            ob.data.users = 1
+
+
+own_rig(cl_scene, cl_coll)
 ClearLightsOp = ns["LM_OT_clear_lights"]
 
 check("clear_lights poll: True when Presets collection has objects",
@@ -1826,6 +1868,10 @@ open(os.path.join(pkgs, "alpha", "a.blend1"), "wb").close()
 open(os.path.join(pkgs, "beta", "b.txt"), "wb").close()
 
 _installed_packages = ns["_installed_packages"]
+check("ignore unmanaged packages", _installed_packages(pkgs) == [])
+for name in ("alpha", "beta"):
+    with open(os.path.join(pkgs, name, ns["_PACKAGE_MARKER"]), "w") as fh:
+        fh.write("LAMPOCHKA/1 " + name)
 listing = _installed_packages(pkgs)
 check("installed packages lists folders with blend counts",
       listing == [("alpha", 1), ("beta", 0)], listing)
@@ -1971,16 +2017,19 @@ obj_a.data = ldata_a
 obj_b = FakeObj('EMPTY', name="iRig")
 int_coll.objects.link(obj_a)
 int_coll.objects.link(obj_b)
+cl_scene.collection.children.link(int_coll)
+own_rig(cl_scene, int_coll)
+int_ctx = types.SimpleNamespace(scene=cl_scene)
 IntensityClass = type("IS", (), {"preset_intensity": 2.0})
-ns["update_preset_intensity"](IntensityClass(), None)
+ns["update_preset_intensity"](IntensityClass(), int_ctx)
 check("intensity x2 scales preset lights", ldata_a.energy == 200.0)
 check("intensity stores base energy", ldata_a.get("lm_base_energy") == 100.0)
 IntensityClass.preset_intensity = 1.5
-ns["update_preset_intensity"](IntensityClass(), None)
+ns["update_preset_intensity"](IntensityClass(), int_ctx)
 check("intensity no compounding (base x1.5 = 150)",
       ldata_a.energy == 150.0)
 IntensityClass.preset_intensity = 1.0
-ns["update_preset_intensity"](IntensityClass(), None)
+ns["update_preset_intensity"](IntensityClass(), int_ctx)
 check("intensity back to authored", ldata_a.energy == 100.0)
 _intensity_data_b = ldata_b  # empty has no light data — must be skipped
 _intensity_obj_b = obj_b
@@ -2037,7 +2086,7 @@ check("batch clear resets power", batch_ctx.scene.lm_settings.batch_power == 1.0
 # preset rotation Z: roots get the angle stored, matrices are spun
 obj_a.matrix_world = FakeMat()
 obj_b.matrix_world = FakeMat()
-rot_ctx = types.SimpleNamespace(
+rot_ctx = types.SimpleNamespace(scene=cl_scene,
     view_layer=types.SimpleNamespace(update=lambda: None))
 RotClass = type("RS", (), {"preset_rotation_z": 1.5707963})
 ns["update_preset_rotation"](RotClass(), rot_ctx)
@@ -2482,7 +2531,7 @@ if _uc:
         def is_registered(self, fn):
             return fn in self.registered
 
-        def register(self, fn, first_interval=0):
+        def register(self, fn, first_interval=0, persistent=False):
             self.registered.append(fn)
 
         def unregister(self, fn):
